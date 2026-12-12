@@ -1,0 +1,112 @@
+# Clay Mail
+
+A fast desktop client for Gmail, built with [Wails v3](https://v3.wails.io) (Go) and React, in the same stack and style as [Clay Calendar](https://github.com/Jishnu-Prasad888/calendar). It comes with a command-line tool, `claymail`, so your AI agents can write email for you. Nothing an agent writes is sent until you approve it.
+
+### Note: THIS PROJECT IS MADE FOR PERSONAL USE. EVERYTHING HERE IS AI GENERATED. USE WITH CAUTION.
+
+## Features
+
+- **Gmail's layout and interactions**
+  - Conversation list with stars, importance, labels, attachments and hover actions.
+  - Reading pane to the right, or full-width conversations.
+  - Bulk select, archive, delete, spam, read/unread, label, and delete forever.
+  - Paging, plus "Load older mail" that fetches further back from Gmail.
+  - Gmail search syntax. Results fall back to the local cache when offline.
+  - Keyboard shortcuts in Gmail's style (press `?`).
+- **Reading**
+  - Mail renders in a sandboxed frame that can't reach the app. Its own scripts run there by default; you can turn them off in Settings.
+  - Remote images load by default. Turn that off in Settings to block them until you choose "Show images".
+  - Quoted history is trimmed. Attachments download to your Downloads folder.
+- **Writing**
+  - Floating compose windows that you can minimize or expand.
+  - Rich-text editor, attachments by picker or drag-and-drop, and recipient autocomplete from your mail.
+  - Reply, reply all and forward. Each account gets its own signature.
+  - Drafts autosave to Gmail. Undo send lasts up to 30 seconds.
+- **Multiple accounts**
+  - All inboxes together, or one account at a time.
+  - Each account has its own labels and unread counts.
+  - Pick which account a message is sent from.
+- **Desktop**
+  - New-mail notifications. You can mute them per account.
+  - Tray icon with an unread and approval count.
+  - Start at login (it starts quietly in the tray), keep running in the background, and single instance.
+- **Sync**: incremental sync with the Gmail History API, and an offline queue that retries changes when you're back online.
+- **Appearance**: light, dark and system themes, accent color, and comfortable or compact density.
+
+## The approval queue (for your agents)
+
+Agents use the `claymail` CLI. It can only **queue** mail; it never sends.
+
+```bash
+claymail send --to "Dana <dana@example.com>" --subject "Thursday's review" \
+  --body "Hi Dana, ..." --agent my-assistant --note "Following up on Monday's email"
+claymail wait q-7mx2kp9a          # exit 0 sent, 3 rejected, 4 discarded, 5 timed out
+```
+
+In the app, **Approval queue** in the sidebar shows each draft with the agent's note explaining why it was written:
+
+- **Approve & send**: sends it, with undo.
+- **Edit**: changes it before you approve.
+- **Reject**: moves it to the **Rejected** pile with optional feedback.
+
+In the Rejected pile you can edit a draft and send it, return it to the queue, send it as is, or discard it. Agents can read your feedback with `claymail queue show <id>` and revise the draft (`claymail queue revise`), which puts it back in the queue. **History** keeps sent and discarded drafts, and you can restore discarded ones.
+
+The app notifies you when a draft arrives. The CLI writes to the app's local database, so agents can queue mail even while the app is closed.
+
+- `claymail guide` (also in [docs/AGENTS.md](docs/AGENTS.md)) is the full guide to give an agent.
+- **Settings → Agents & CLI** has copyable instructions, an "Add to PATH" button (it links `~/.local/bin/claymail`), and a switch for whether agents may read your mail (`list`, `search`, `read`).
+- Agents can set their name with `--agent` or `CLAYMAIL_AGENT`.
+
+## Google setup
+
+The first-run screen walks you through these steps:
+
+1. Create a project in [Google Cloud Console](https://console.cloud.google.com/projectcreate).
+2. Enable the **Gmail API**.
+3. Configure the consent screen. Testing mode is fine for personal use, but add every account you sign in with as a **test user**.
+4. Create an OAuth client of type **Desktop app** and download its JSON file.
+5. Drop the file onto the app, or paste the client ID and secret.
+
+The app requests `openid`, `email`, `profile` and `https://mail.google.com/`. The full Gmail scope is needed to delete mail forever. Sign-in uses the system browser with PKCE and a loopback redirect. Tokens and the client secret are kept in the system keyring and never reach the web view.
+
+## Development
+
+You need Go 1.26+, Node.js 22+, and the Wails CLI (`go install github.com/wailsapp/wails/v3/cmd/wails3@latest`).
+
+Linux also needs:
+
+- GTK 3 and WebKitGTK 4.1 development packages:
+  - Debian/Ubuntu: `libgtk-3-dev libwebkit2gtk-4.1-dev`
+  - Fedora: `gtk3-devel webkit2gtk4.1-devel`
+- A Secret Service provider, such as GNOME Keyring or KeePassXC.
+
+```bash
+wails3 dev               # app with hot reload
+wails3 task build        # app and the claymail CLI in bin/
+wails3 task build:cli    # just the CLI
+wails3 task check        # go vet, go test and the frontend checks
+```
+
+The Taskfile builds Linux with `-tags gtk3`. On systems with GTK 4 and WebKitGTK 6.0, pass `EXTRA_TAGS=` to use Wails' GTK 4 backend. To run `go` commands directly, add `-tags gtk3`.
+
+Frontend-only work runs without Go: run `cd frontend && npm run dev`, then open `http://127.0.0.1:9245/?demo`. That uses an in-memory demo with two accounts and sample agent drafts, and a new agent draft arrives after about 20 seconds. Use `?demo=first-run` to try onboarding.
+
+Data lives in `~/.local/share/app.claymail.desktop` on Linux (`mail.sqlite3`, plus queued attachments). Set `CLAYMAIL_DATA_DIR` to use another directory; both the app and the CLI honor it.
+
+## Packaging
+
+```bash
+wails3 package           # .deb, .rpm and AppImage on Linux; packages install claymail too
+```
+
+## Architecture
+
+The Go side (`main.go`, `service.go`, `desktop.go` and `internal/`) owns:
+
+- `internal/auth`: OAuth and the keyring.
+- `internal/syncer`: the Gmail API, sync, and the offline mutation queue.
+- `internal/store`: SQLite (WAL), including the agent queue table.
+- `internal/agentq`: the shared logic behind the CLI and the app's queue.
+- `desktop.go`: notifications, the tray, autostart, and watching for new agent drafts.
+
+`cmd/claymail` is the agent CLI. The React frontend calls the generated bindings in `frontend/bindings` and listens for these backend events: `sync-state-changed`, `data-changed`, `auth-progress`, `open-target` and `tray-action`.

@@ -1,0 +1,62 @@
+version: '3'
+
+vars:
+  APP_NAME: "clay-mail"
+  BIN_DIR: "bin"
+  PACKAGE_MANAGER: '{{.PACKAGE_MANAGER | default "npm"}}'
+  VITE_PORT: '{{.WAILS_VITE_PORT | default 9245}}'
+  GOOS: '{{.GOOS | default OS}}'
+  # Most distributions ship WebKitGTK 4.1 for GTK 3; Wails' default is GTK 4.
+  # Clear it (EXTRA_TAGS=) on systems with webkitgtk-6.0.
+  EXTRA_TAGS: '{{.EXTRA_TAGS | default (ternary "gtk3" "" (eq OS "linux"))}}'
+
+includes:
+  common: ./build/Taskfile.yml
+  windows: ./build/windows/Taskfile.yml
+  darwin: ./build/darwin/Taskfile.yml
+  linux: ./build/linux/Taskfile.yml
+
+tasks:
+  build:
+    summary: Builds the application and the claymail CLI next to it
+    cmds:
+      - task: "{{.GOOS}}:build"
+        vars:
+          EXTRA_TAGS: '{{.EXTRA_TAGS}}'
+      - task: build:cli
+
+  build:cli:
+    summary: Builds the claymail command-line tool agents use to queue mail
+    cmds:
+      - go build -trimpath -buildvcs=false -ldflags="-w -s" -o {{.BIN_DIR}}/claymail{{if eq OS "windows"}}.exe{{end}} ./cmd/claymail
+    sources:
+      - cmd/claymail/**/*.go
+      - internal/**/*.go
+      - internal/store/migrations/*.sql
+    generates:
+      - '{{.BIN_DIR}}/claymail{{if eq OS "windows"}}.exe{{end}}'
+
+  package:
+    summary: Packages a production build of the application (with the claymail CLI)
+    cmds:
+      - task: build:cli
+      - task: "{{.GOOS}}:package"
+        vars:
+          EXTRA_TAGS: '{{.EXTRA_TAGS}}'
+
+  run:
+    summary: Runs the application
+    cmds:
+      - task: "{{.GOOS}}:run"
+
+  dev:
+    summary: Runs the application in development mode
+    cmds:
+      - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}
+
+  check:
+    summary: Runs every Go and frontend check
+    cmds:
+      - go vet {{if .EXTRA_TAGS}}-tags {{.EXTRA_TAGS}}{{end}} ./...
+      - go test {{if .EXTRA_TAGS}}-tags {{.EXTRA_TAGS}}{{end}} ./...
+      - cd frontend && npm run check
