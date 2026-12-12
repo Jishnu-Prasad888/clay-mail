@@ -238,7 +238,11 @@ func (s *MailService) GetThread(ctx context.Context, accountID, threadID string)
 		unchecked = unchecked || m.SenderCheck == ""
 	}
 	if missing || unchecked {
-		fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		wait := 30 * time.Second
+		if !missing { // it can be read already; don't hold it up for the check
+			wait = 4 * time.Second
+		}
+		fctx, cancel := context.WithTimeout(ctx, wait)
 		ferr := s.engine.FetchThread(fctx, accountID, threadID)
 		cancel()
 		if ferr != nil && len(msgs) == 0 {
