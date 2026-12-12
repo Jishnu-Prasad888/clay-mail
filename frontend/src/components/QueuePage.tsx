@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   ArchiveRestore,
+  ArrowLeft,
   Bot,
   Check,
   CircleAlert,
@@ -28,8 +29,10 @@ import {
   listDate,
   parseAddress,
   relative,
+  splitAddresses,
 } from '../lib/format';
-import { fileToBase64 } from '../lib/ipc';
+import { readFiles } from '../lib/attachments';
+import { forwardKey, keyTaken } from '../lib/keys';
 import { htmlToText } from '../lib/text';
 import { AgentAvatar } from './Avatar';
 import { MessageBody } from './MessageBody';
@@ -37,6 +40,10 @@ import { RecipientField } from './RecipientField';
 import { RichEditor } from './RichEditor';
 import type { QueueTab } from './Sidebar';
 import { ConfirmDialog } from './Prompts';
+import { hasOpenLayer } from './ui/layers';
+
+/** How long a draft must be on screen before A or a click approves it. */
+const LOOK_FIRST = 700;
 
 type QueuePageProps = {
   tab: QueueTab;
@@ -47,15 +54,23 @@ type QueuePageProps = {
   counts: { pending: number; rejected: number };
   dark: boolean;
   shortcuts: boolean;
+  /** Too narrow for the list and a draft side by side: show one of them. */
+  narrow?: boolean;
   onTab: (tab: QueueTab) => void;
   onSelect: (id: string | undefined) => void;
   onApprove: (item: QueueItem) => void;
   onReject: (item: QueueItem, feedback: string) => void;
+  /** Saves edits to the given revision. Resolves to whether that worked. */
   onSave: (
     item: QueueItem,
+    revision: number,
     input: QueueInput,
     then?: 'send' | 'requeue',
-  ) => void;
+  ) => Promise<boolean>;
+  /** Tells whether an edit would be lost by leaving the draft. */
+  onUnsaved: (unsaved: boolean) => void;
+  onOpenAttachment: (item: QueueItem, attachment: AttachmentInput) => void;
+  onError: (message: string) => void;
   onRequeue: (item: QueueItem) => void;
   onDiscard: (item: QueueItem) => void;
   onRestore: (item: QueueItem) => void;
@@ -97,18 +112,41 @@ function EmptyQueue({ tab }: { tab: QueueTab }) {
   );
 }
 
+/** Whether two versions of a message differ in more than layout. */
+function textDiffers(html: string, text: string): boolean {
+  const words = (value: string) =>
+    value
+      .toLowerCase()
+      // Text versions spell out links and mark up emphasis in their own way.
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/[^\p{L}\p{N}]+/gu, '');
+  return words(htmlToText(html)) !== words(text);
+}
+
 /** Edits an agent's draft in place. */
 function QueueEditor({
   item,
   accounts,
   onCancel,
   onSave,
+  onUnsaved,
+  onError,
 }: {
   item: QueueItem;
   accounts: readonly Account[];
   onCancel: () => void;
-  onSave: (input: QueueInput, then?: 'send' | 'requeue') => void;
+  onSave: (
+    revision: number,
+    input: QueueInput,
+    then?: 'send' | 'requeue',
+  ) => Promise<boolean>;
+  onUnsaved: (unsaved: boolean) => void;
+  onError: (message: string) => void;
 }) {
+  // What these edits are based on, even when the agent revises the draft.
+  const [revision] = useState(item.revision);
+  const [saving, setSaving] = useState(false);
+  const [typed, setTyped] = useState({ to: '', cc: '', bcc: '' });
   const [accountId, setAccountId] = useState(item.accountId);
   const [to, setTo] = useState<string[]>([...item.to]);
   const [cc, setCc] = useState<string[]>([...item.cc]);
@@ -120,12 +158,36 @@ function QueueEditor({
     ...item.attachments,
   ]);
   const fileInput = useRef<HTMLInputElement>(null);
-  const isHtml = Boolean(item.bodyHtml.trim());
+  const [isHtml] = useState(Boolean(item.bodyHtml.trim()));
+  const all = {
+    to: [...to, ...splitAddresses(typed.to)],
+    cc: [...cc, ...splitAddresses(typed.cc)],
+    bcc: [...bcc, ...splitAddresses(typed.bcc)],
+  };
+  const first = useRef('');
+  const state = JSON.stringify([
+    accountId,
+    all,
+    subject,
+    isHtml ? html : text,
+    attachments.map((a) => [a.name, a.size, a.path]),
+  ]);
+  const changed = useRef(onUnsaved);
+  useEffect(() => {
+    changed.current = onUnsaved;
+  });
+  useEffect(() => {
+    first.current ||= state;
+    changed.current(first.current !== state);
+  }, [state]);
+  useEffect(() => () => changed.current(false), []);
+  const save = (then?: 'send' | 'requeue') => {
+    setSaving(true);
+    void onSave(revision, input(), then).finally(() => setSaving(false));
+  };
   const input = (): QueueInput => ({
     accountId,
-    to,
-    cc,
-    bcc,
+    ...all,
     subject,
     bodyText: isHtml ? htmlToText(html) : text,
     bodyHtml: isHtml ? html : '',
@@ -134,7 +196,8 @@ function QueueEditor({
     note: item.note,
   });
   const valid =
-    to.length + cc.length + bcc.length > 0 &&
+    !saving &&
+    all.to.length + all.cc.length + all.bcc.length > 0 &&
     (isHtml ? htmlToText(html).trim() : text.trim());
 
   return (
@@ -142,7 +205,7 @@ function QueueEditor({
       className="queue-editor"
       onSubmit={(event) => {
         event.preventDefault();
-        onSave(input());
+        save();
       }}
     >
       {accounts.length > 1 && (
@@ -161,9 +224,33 @@ function QueueEditor({
           </select>
         </label>
       )}
-      <RecipientField label="To" value={to} onChange={setTo} />
-      <RecipientField label="Cc" value={cc} onChange={setCc} />
-      <RecipientField label="Bcc" value={bcc} onChange={setBcc} />
+      <RecipientField
+        label="To"
+        value={to}
+        text={typed.to}
+        onChange={(value, entered) => {
+          setTo(value);
+          setTyped((t) => ({ ...t, to: entered }));
+        }}
+      />
+      <RecipientField
+        label="Cc"
+        value={cc}
+        text={typed.cc}
+        onChange={(value, entered) => {
+          setCc(value);
+          setTyped((t) => ({ ...t, cc: entered }));
+        }}
+      />
+      <RecipientField
+        label="Bcc"
+        value={bcc}
+        text={typed.bcc}
+        onChange={(value, entered) => {
+          setBcc(value);
+          setTyped((t) => ({ ...t, bcc: entered }));
+        }}
+      />
       <input
         className="composer__subject"
         aria-label="Subject"
@@ -214,16 +301,10 @@ function QueueEditor({
         onChange={(event) => {
           const files = Array.from(event.target.files ?? []);
           event.target.value = '';
-          void Promise.all(
-            files.map(async (file) => ({
-              name: file.name,
-              mimeType: file.type || 'application/octet-stream',
-              size: file.size,
-              data: await fileToBase64(file),
-            })),
-          ).then((added) =>
-            setAttachments((current) => [...current, ...added]),
-          );
+          void readFiles(files, attachments).then(({ added, error }) => {
+            if (error) onError(error);
+            setAttachments((current) => [...current, ...added]);
+          });
         }}
       />
       <footer className="queue-actions">
@@ -231,7 +312,7 @@ function QueueEditor({
           type="button"
           className="filled-button"
           disabled={!valid}
-          onClick={() => onSave(input(), 'send')}
+          onClick={() => save('send')}
         >
           <Send size={16} /> Save & send
         </button>
@@ -240,7 +321,7 @@ function QueueEditor({
             type="button"
             className="outlined-button"
             disabled={!valid}
-            onClick={() => onSave(input(), 'requeue')}
+            onClick={() => save('requeue')}
           >
             <RotateCcw size={16} /> Save & return to queue
           </button>
@@ -270,6 +351,7 @@ function QueueDetail({
   dark,
   editing,
   onEdit,
+  onBack,
   ...actions
 }: {
   item: QueueItem;
@@ -277,6 +359,8 @@ function QueueDetail({
   dark: boolean;
   editing: boolean;
   onEdit: (editing: boolean) => void;
+  /** Set when the list is hidden. */
+  onBack?: () => void;
 } & Pick<
   QueuePageProps,
   | 'onApprove'
@@ -287,6 +371,9 @@ function QueueDetail({
   | 'onRestore'
   | 'onDelete'
   | 'onOpenThread'
+  | 'onOpenAttachment'
+  | 'onUnsaved'
+  | 'onError'
   | 'onLink'
 >) {
   const [rejecting, setRejecting] = useState(false);
@@ -297,10 +384,24 @@ function QueueDetail({
     if (rejecting) feedbackRef.current?.focus();
   }, [rejecting]);
   const account = accounts.find((a) => a.id === item.accountId);
+  const [plain, setPlain] = useState(false);
+  const both = Boolean(item.bodyHtml.trim() && item.bodyText.trim());
+  const differs = both && textDiffers(item.bodyHtml, item.bodyText);
+  // Says so when the agent changes the draft under the reader's eyes.
+  const [revision, setRevision] = useState(item.revision);
   const open = item.status === 'pending' || item.status === 'rejected';
 
   return (
     <article className="queue-detail" aria-label={`Draft ${item.subject}`}>
+      {onBack && (
+        <button
+          type="button"
+          className="text-button queue-detail__back"
+          onClick={onBack}
+        >
+          <ArrowLeft size={18} /> Back to the list
+        </button>
+      )}
       <header className="queue-detail__header">
         <AgentAvatar size={44} />
         <div>
@@ -319,6 +420,22 @@ function QueueDetail({
         </span>
       </header>
 
+      {revision !== item.revision && !editing && (
+        <div className="callout callout--feedback" role="alert">
+          <CircleAlert size={18} />
+          <div>
+            <strong>The agent just changed this draft</strong>
+            <p>You’re now looking at the new version.</p>
+          </div>
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => setRevision(item.revision)}
+          >
+            OK
+          </button>
+        </div>
+      )}
       {item.note && (
         <div className="callout callout--agent">
           <Bot size={18} />
@@ -362,10 +479,16 @@ function QueueDetail({
           item={item}
           accounts={accounts}
           onCancel={() => onEdit(false)}
-          onSave={(input, then) => {
-            actions.onSave(item, input, then);
-            onEdit(false);
+          onSave={async (edited, input, then) => {
+            const saved = await actions.onSave(item, edited, input, then);
+            if (saved) {
+              setRevision(edited + 1);
+              onEdit(false);
+            }
+            return saved;
           }}
+          onUnsaved={actions.onUnsaved}
+          onError={actions.onError}
         />
       ) : (
         <>
@@ -405,12 +528,52 @@ function QueueDetail({
               </>
             )}
           </dl>
+          {differs && (
+            <div className="callout callout--feedback">
+              <CircleAlert size={18} />
+              <div>
+                <strong>The plain-text version says something else</strong>
+                <p>
+                  Some recipients read that version. Look at both before you
+                  approve.
+                </p>
+              </div>
+            </div>
+          )}
+          {both && (
+            <span
+              className="segmented"
+              role="radiogroup"
+              aria-label="Version of the message"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={!plain}
+                onClick={() => setPlain(false)}
+              >
+                Formatted
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={plain}
+                onClick={() => setPlain(true)}
+              >
+                Plain text
+              </button>
+            </span>
+          )}
           <div className="queue-preview">
             <MessageBody
-              html={item.bodyHtml}
+              html={plain ? undefined : item.bodyHtml}
               text={item.bodyText}
               allowImages={false}
               dark={dark}
+              onKey={(key, repeat) => {
+                // Approving takes a key or click outside the draft's text.
+                if (key !== 'a') forwardKey(key, repeat);
+              }}
               onLink={actions.onLink}
             />
           </div>
@@ -422,9 +585,12 @@ function QueueDetail({
               </h4>
               <div className="attachments__grid">
                 {item.attachments.map((attachment) => (
-                  <span
+                  <button
                     key={attachment.name + (attachment.path ?? '')}
-                    className="attachment-chip attachment-chip--static"
+                    type="button"
+                    className="attachment-chip"
+                    title={`Open ${attachment.name}`}
+                    onClick={() => actions.onOpenAttachment(item, attachment)}
                   >
                     <span className="attachment-chip__icon">
                       <FileText size={20} />
@@ -433,7 +599,7 @@ function QueueDetail({
                       <strong>{attachment.name}</strong>
                       <small>{fileSize(attachment.size ?? 0)}</small>
                     </span>
-                  </span>
+                  </button>
                 ))}
               </div>
             </div>
@@ -618,42 +784,81 @@ export function QueuePage(props: QueuePageProps) {
     counts,
     dark,
     shortcuts,
+    narrow = false,
     onTab,
     onSelect,
   } = props;
   const [editing, setEditing] = useState<string>();
-  const selected = items.find((item) => item.id === selectedId) ?? items.at(0);
+  // Without a choice the first draft shows, and stays when others come in.
+  const [held, setHeld] = useState<string>();
+  const selected =
+    items.find((item) => item.id === selectedId) ??
+    (narrow
+      ? undefined
+      : (items.find((item) => item.id === held) ?? items.at(0)));
   const shown = selected?.id;
-  const latest = useRef({ items, selected, editing, props });
+  if (held !== shown) setHeld(shown);
+  if (editing && editing !== shown) setEditing(undefined);
+
+  // A draft that just took the place of another, or of an older version of
+  // itself, can't be approved by a key or click meant for that one.
+  const version = selected && `${selected.id}/${String(selected.revision)}`;
+  const since = useRef<{ version?: string; at: number }>({ at: 0 });
   useEffect(() => {
-    latest.current = { items, selected, editing, props };
+    if (since.current.version === version) return;
+    const changed = since.current.version !== undefined;
+    since.current = { version, at: changed ? Date.now() : 0 };
+  }, [version]);
+  const approve = (item: QueueItem) => {
+    if (Date.now() - since.current.at >= LOOK_FIRST) props.onApprove(item);
+  };
+
+  const latest = useRef({ items, selected, editing, props, approve });
+  useEffect(() => {
+    latest.current = { items, selected, editing, props, approve };
   });
+  const list = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    const row = list.current?.querySelector<HTMLElement>(
+      '[aria-selected="true"]',
+    );
+    if (!row) return;
+    if (document.documentElement.dataset.nav === 'keys')
+      row.scrollIntoView({ block: 'nearest' });
+    if (list.current?.contains(document.activeElement))
+      row.focus({ preventScroll: true });
+  }, [shown]);
 
   // Keyboard: j/k move, a approve, e edit, r reject (pending only).
   useEffect(() => {
     if (!shortcuts) return;
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target instanceof Element ? event.target : null;
-      if (
-        target?.closest(
-          'input, textarea, select, [contenteditable="true"], .composer, [role="dialog"]',
-        )
-      )
-        return;
+      if (keyTaken(event) || hasOpenLayer()) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const {
-        items: list,
+        items: rows,
         selected: current,
         editing: isEditing,
         props: p,
+        approve: approveItem,
       } = latest.current;
       if (isEditing) return;
-      const index = current ? list.indexOf(current) : -1;
-      if (event.key === 'j' && index < list.length - 1)
-        p.onSelect(list[index + 1].id);
-      else if (event.key === 'k' && index > 0) p.onSelect(list[index - 1].id);
-      else if (event.key === 'a' && current?.status === 'pending')
-        p.onApprove(current);
+      const index = current ? rows.indexOf(current) : -1;
+      const move = (to: number) => {
+        document.documentElement.dataset.nav = 'keys';
+        p.onSelect(rows[to].id);
+      };
+      if (event.key === 'j' && index < rows.length - 1) move(index + 1);
+      else if (event.key === 'k' && index > 0) move(index - 1);
+      else if (event.key === 'a' && current?.status === 'pending') {
+        // Holding the key must not approve the drafts that follow.
+        if (!event.repeat) approveItem(current);
+      } else if (
+        (event.key === 'u' || event.key === 'Escape') &&
+        p.narrow &&
+        current
+      )
+        p.onSelect(undefined);
       else if (
         event.key === 'e' &&
         current &&
@@ -698,10 +903,7 @@ export function QueuePage(props: QueuePageProps) {
                 type="button"
                 role="tab"
                 aria-selected={tab === id}
-                onClick={() => {
-                  setEditing(undefined);
-                  onTab(id);
-                }}
+                onClick={() => onTab(id)}
               >
                 {id === 'pending' ? (
                   <Clock size={16} />
@@ -720,8 +922,10 @@ export function QueuePage(props: QueuePageProps) {
         </div>
       </header>
       {loading && <div className="loading-bar loading-bar--top" />}
-      <div className="queue-layout">
+      <div className="queue-layout" data-narrow={narrow}>
         <ul
+          ref={list}
+          hidden={narrow && selected !== undefined}
           className="queue-list"
           role="listbox"
           aria-label={TABS.find((t) => t.id === tab)?.label}
@@ -734,9 +938,31 @@ export function QueuePage(props: QueuePageProps) {
               aria-selected={item.id === shown}
               className="queue-row"
               data-status={item.status}
-              onClick={() => {
-                setEditing(undefined);
-                onSelect(item.id);
+              tabIndex={item.id === (shown ?? items[0].id) ? 0 : -1}
+              onClick={() => onSelect(item.id)}
+              onKeyDown={(event) => {
+                if (event.ctrlKey || event.metaKey || event.altKey) return;
+                const step =
+                  event.key === 'ArrowDown'
+                    ? 1
+                    : event.key === 'ArrowUp'
+                      ? -1
+                      : 0;
+                if (event.key === 'Enter' || event.key === ' ')
+                  onSelect(item.id);
+                else if (step && narrow) {
+                  const row =
+                    step > 0
+                      ? event.currentTarget.nextElementSibling
+                      : event.currentTarget.previousElementSibling;
+                  (row as HTMLElement | null)?.focus();
+                } else if (step) {
+                  const next = items[items.indexOf(item) + step] as
+                    QueueItem | undefined;
+                  document.documentElement.dataset.nav = 'keys';
+                  if (next) onSelect(next.id);
+                } else return;
+                event.preventDefault();
               }}
             >
               <div className="queue-row__top">
@@ -782,7 +1008,10 @@ export function QueuePage(props: QueuePageProps) {
             </li>
           ))}
         </ul>
-        <div className="queue-detail-pane">
+        <div
+          className="queue-detail-pane"
+          hidden={narrow && selected === undefined}
+        >
           {selected ? (
             <QueueDetail
               key={selected.id}
@@ -791,7 +1020,8 @@ export function QueuePage(props: QueuePageProps) {
               dark={dark}
               editing={editing === selected.id}
               onEdit={(on) => setEditing(on ? selected.id : undefined)}
-              onApprove={props.onApprove}
+              onBack={narrow ? () => onSelect(undefined) : undefined}
+              onApprove={approve}
               onReject={props.onReject}
               onSave={props.onSave}
               onRequeue={props.onRequeue}
@@ -799,6 +1029,9 @@ export function QueuePage(props: QueuePageProps) {
               onRestore={props.onRestore}
               onDelete={props.onDelete}
               onOpenThread={props.onOpenThread}
+              onOpenAttachment={props.onOpenAttachment}
+              onUnsaved={props.onUnsaved}
+              onError={props.onError}
               onLink={props.onLink}
             />
           ) : (

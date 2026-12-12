@@ -19,11 +19,12 @@ export function AppVersion(): $CancellablePromise<string> {
 }
 
 /**
- * ApproveQueueItem sends a pending (or edited, rejected) item. It returns an
- * undo token; the send waits for the undo delay like any other.
+ * ApproveQueueItem sends a pending (or edited, rejected) item. revision is the
+ * one the user looked at; a newer one isn't sent. It returns an undo token; the
+ * send waits for the undo delay like any other.
  */
-export function ApproveQueueItem(id: string): $CancellablePromise<number> {
-    return $Call.ByID(4097843257, id);
+export function ApproveQueueItem(id: string, revision: number): $CancellablePromise<number> {
+    return $Call.ByID(4097843257, id, revision);
 }
 
 export function Bootstrap(): $CancellablePromise<model$0.AppSnapshot> {
@@ -37,8 +38,22 @@ export function CLIInfo(): $CancellablePromise<model$0.CLIInfo> {
     return $Call.ByID(1933661640);
 }
 
+/**
+ * CacheSize is how many bytes of mail content are stored on this computer.
+ */
+export function CacheSize(): $CancellablePromise<number> {
+    return $Call.ByID(1383002729);
+}
+
 export function CancelGoogleAuth(): $CancellablePromise<void> {
     return $Call.ByID(2079067169);
+}
+
+/**
+ * ClearCache drops the stored content. Messages download again when opened.
+ */
+export function ClearCache(): $CancellablePromise<void> {
+    return $Call.ByID(2852929399);
 }
 
 export function Contacts(query: string): $CancellablePromise<model$0.Address[] | null> {
@@ -46,10 +61,12 @@ export function Contacts(query: string): $CancellablePromise<model$0.Address[] |
 }
 
 /**
- * DeleteForever permanently deletes conversations. It can't be undone.
+ * DeleteForever permanently deletes the messages of conversations that are in
+ * Trash or Spam; labelID names one of the two, or neither for both. Other
+ * messages of the same conversations stay. It can't be undone.
  */
-export function DeleteForever(threads: model$0.ThreadRef[] | null): $CancellablePromise<void> {
-    return $Call.ByID(2891399032, threads);
+export function DeleteForever(threads: model$0.ThreadRef[] | null, labelID: string): $CancellablePromise<void> {
+    return $Call.ByID(2891399032, threads, labelID);
 }
 
 /**
@@ -83,10 +100,17 @@ export function ImportOAuthClientFile(contents: string): $CancellablePromise<mod
 }
 
 /**
- * InstallCLI links the CLI into ~/.local/bin.
+ * InstallCLI links the CLI into ~/.local/bin, or copies it from an AppImage.
  */
 export function InstallCLI(): $CancellablePromise<model$0.CLIInfo> {
     return $Call.ByID(2423799133);
+}
+
+/**
+ * LaunchLink returns the mailto: link the app was started with, once.
+ */
+export function LaunchLink(): $CancellablePromise<string> {
+    return $Call.ByID(1357360769);
 }
 
 export function ListQueue(statuses: string[] | null): $CancellablePromise<model$0.QueueItem[] | null> {
@@ -125,6 +149,14 @@ export function ModifyThreads(threads: model$0.ThreadRef[] | null, add: string[]
  */
 export function OpenPath(path: string): $CancellablePromise<void> {
     return $Call.ByID(1968716321, path);
+}
+
+/**
+ * OpenQueueAttachment opens a copy of a file attached to a queued message, so
+ * it can be checked before approving.
+ */
+export function OpenQueueAttachment(id: string, path: string): $CancellablePromise<void> {
+    return $Call.ByID(3037275688, id, path);
 }
 
 /**
@@ -180,11 +212,12 @@ export function SaveDraft($in: model$0.ComposeInput): $CancellablePromise<string
 }
 
 /**
- * Search runs a Gmail search (full Gmail syntax) and falls back to the local
- * cache when offline.
+ * Search runs a Gmail search (full Gmail syntax) for up to limit messages an
+ * account. Accounts that can't be reached are searched in the local cache, and
+ * the result says which.
  */
-export function Search(accountID: string, query: string): $CancellablePromise<model$0.ThreadSummary[] | null> {
-    return $Call.ByID(425535122, accountID, query);
+export function Search(accountID: string, query: string, limit: number): $CancellablePromise<model$0.SearchPage> {
+    return $Call.ByID(425535122, accountID, query, limit);
 }
 
 /**
@@ -225,6 +258,9 @@ export function Undo(token: number): $CancellablePromise<void> {
     return $Call.ByID(1241229448, token);
 }
 
+/**
+ * UntrashThreads moves conversations from Trash back to the inbox.
+ */
 export function UntrashThreads(threads: model$0.ThreadRef[] | null): $CancellablePromise<number> {
     return $Call.ByID(1758539274, threads);
 }
@@ -238,9 +274,9 @@ export function UpdatePreferences(input: model$0.Preferences): $CancellablePromi
 }
 
 /**
- * UpdateQueueItem saves the user's edits to a pending or rejected item.
- * Attachments with Data are new; those with Path are kept.
+ * UpdateQueueItem saves the user's edits to the given revision of a pending or
+ * rejected item. Attachments with Data are new; those with Path are kept.
  */
-export function UpdateQueueItem(id: string, $in: model$0.QueueInput): $CancellablePromise<model$0.QueueItem> {
-    return $Call.ByID(3724700617, id, $in);
+export function UpdateQueueItem(id: string, revision: number, $in: model$0.QueueInput): $CancellablePromise<model$0.QueueItem> {
+    return $Call.ByID(3724700617, id, revision, $in);
 }

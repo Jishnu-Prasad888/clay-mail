@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,10 +27,8 @@ import (
 	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
 	"github.com/Jishnu-Prasad888/my-mail/internal/store"
 	"github.com/Jishnu-Prasad888/my-mail/internal/syncer"
+	"github.com/Jishnu-Prasad888/my-mail/internal/version"
 )
-
-// How long Undo stays available for actions other than sending.
-const undoWindow = 10 * time.Second
 
 // MailService is the API the frontend calls.
 type MailService struct {
@@ -157,47 +158,66 @@ func (s *MailService) LoadOlder(ctx context.Context, accountID, labelID string) 
 	return more, userError(firstErr)
 }
 
-// Search runs a Gmail search (full Gmail syntax) and falls back to the local
-// cache when offline.
-func (s *MailService) Search(ctx context.Context, accountID, query string) ([]model.ThreadSummary, error) {
+// Search runs a Gmail search (full Gmail syntax) for up to limit messages an
+// account. Accounts that can't be reached are searched in the local cache, and
+// the result says which.
+func (s *MailService) Search(ctx context.Context, accountID, query string, limit int) (model.SearchPage, error) {
+	page := model.SearchPage{Threads: []model.ThreadSummary{}, Local: []model.SearchProblem{}}
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return []model.ThreadSummary{}, nil
+		return page, nil
+	}
+	if limit <= 0 || limit > 2000 {
+		limit = 60
 	}
 	accounts, err := s.store.Accounts()
 	if err != nil {
-		return nil, userError(err)
+		return page, userError(err)
 	}
 	var mu sync.Mutex
 	var refs []model.ThreadRef
 	var wg sync.WaitGroup
-	failed := false
 	for _, a := range accounts {
-		if accountID != "" && a.ID != accountID || a.NeedsReauth {
+		if accountID != "" && a.ID != accountID {
+			continue
+		}
+		if a.NeedsReauth {
+			page.Local = append(page.Local, model.SearchProblem{AccountID: a.ID, Message: "Google access has expired"})
 			continue
 		}
 		wg.Go(func() {
-			r, err := s.engine.Search(ctx, a.ID, query, 60)
+			r, more, err := s.engine.Search(ctx, a.ID, query, limit)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				failed = true
+				reason := userError(err).Error()
+				if api, ok := google.AsAPIError(err); ok && api.Offline() {
+					reason = "you're offline"
+				}
+				page.Local = append(page.Local, model.SearchProblem{AccountID: a.ID, Message: reason})
 				return
 			}
 			refs = append(refs, r...)
+			page.More = page.More || more
 		})
 	}
 	wg.Wait()
-	if failed && len(refs) == 0 {
-		threads, err := s.store.SearchLocal(accountID, query, 100, s.me())
-		return threads, userError(err)
+	if ctx.Err() != nil {
+		return page, userError(ctx.Err())
 	}
-	threads, err := s.store.ThreadSummaries(refs, s.me())
-	if err != nil {
-		return nil, userError(err)
+	if page.Threads, err = s.store.ThreadSummaries(refs, false, s.me()); err != nil {
+		return page, userError(err)
 	}
-	slices.SortStableFunc(threads, func(a, b model.ThreadSummary) int { return strings.Compare(b.Date, a.Date) })
-	return threads, nil
+	for _, p := range page.Local {
+		found, err := s.store.SearchLocal(p.AccountID, query, limit, s.me())
+		if err != nil {
+			return page, userError(err)
+		}
+		page.Threads = append(page.Threads, found...)
+		page.More = page.More || len(found) == limit
+	}
+	slices.SortStableFunc(page.Threads, func(a, b model.ThreadSummary) int { return strings.Compare(b.Date, a.Date) })
+	return page, nil
 }
 
 // GetThread returns a conversation with bodies, fetching them if needed.
@@ -206,6 +226,7 @@ func (s *MailService) GetThread(ctx context.Context, accountID, threadID string)
 	if err != nil {
 		return model.Thread{}, userError(err)
 	}
+	problem := ""
 	missing := len(msgs) == 0
 	for _, m := range msgs {
 		if !m.BodyLoaded {
@@ -219,13 +240,15 @@ func (s *MailService) GetThread(ctx context.Context, accountID, threadID string)
 		if ferr != nil && len(msgs) == 0 {
 			return model.Thread{}, userError(ferr)
 		}
-		if ferr == nil {
+		if ferr != nil {
+			problem = userError(ferr).Error()
+		} else {
 			if msgs, err = s.store.ThreadMessages(accountID, threadID, true); err != nil {
 				return model.Thread{}, userError(err)
 			}
 		}
 	}
-	t := model.Thread{AccountID: accountID, ThreadID: threadID, Messages: msgs, LabelIDs: []string{}}
+	t := model.Thread{AccountID: accountID, ThreadID: threadID, Messages: msgs, LabelIDs: []string{}, Error: problem}
 	for _, m := range msgs {
 		if t.Subject == "" {
 			t.Subject = m.Subject
@@ -250,16 +273,15 @@ type undoEntry struct {
 	kind      string // "modify" | "send" | "queue-send"
 	created   time.Time
 	mutations []int64
-	// inverse changes, applied when the upload already happened
-	inverse []inverseOp
-	queueID string
+	steps     []undoStep
+	queueID   string
 }
 
-type inverseOp struct {
-	accountID   string
-	op          string
-	ids         []string
-	add, remove []string
+// undoStep is one uploaded change and what it did to each message.
+type undoStep struct {
+	accountID string
+	mutation  int64
+	changes   []store.LabelChange
 }
 
 func (s *MailService) remember(e undoEntry) int64 {
@@ -279,13 +301,20 @@ func (s *MailService) remember(e undoEntry) int64 {
 	return s.undoNext
 }
 
-// messageIDs expands thread refs into message ids per account.
+// messageIDs expands thread refs into message ids per account. Messages in
+// Trash and Spam are left out unless includeHidden is set or the conversation
+// has no others.
 func (s *MailService) messageIDs(threads []model.ThreadRef, includeHidden bool) (map[string][]string, error) {
 	out := map[string][]string{}
 	for _, t := range threads {
 		ids, err := s.store.ThreadMessageIDs(t.AccountID, t.ThreadID, includeHidden)
 		if err != nil {
 			return nil, err
+		}
+		if len(ids) == 0 && !includeHidden {
+			if ids, err = s.store.ThreadMessageIDs(t.AccountID, t.ThreadID, true); err != nil {
+				return nil, err
+			}
 		}
 		out[t.AccountID] = append(out[t.AccountID], ids...)
 	}
@@ -301,45 +330,47 @@ func (s *MailService) changed(kinds ...string) {
 func (s *MailService) applyModify(byAccount map[string][]string, op string, add, remove []string) (int64, error) {
 	entry := undoEntry{kind: "modify"}
 	for accountID, ids := range byAccount {
-		if len(ids) == 0 {
-			continue
-		}
-		var changed []string
-		var err error
-		switch op {
-		case "trash":
-			changed, err = s.store.ModifyLabels(accountID, ids, []string{"TRASH"}, nil)
-		case "untrash":
-			changed, err = s.store.ModifyLabels(accountID, ids, nil, []string{"TRASH"})
-		default:
-			changed, err = s.store.ModifyLabels(accountID, ids, add, remove)
-		}
-		if err != nil {
+		if err := s.change(&entry, accountID, op, ids, add, remove); err != nil {
 			return 0, userError(err)
 		}
-		if len(changed) == 0 {
-			continue
-		}
-		id, err := s.store.Enqueue(store.Mutation{AccountID: accountID, Op: op, Payload: model.JSON{"ids": changed, "add": add, "remove": remove}}, 0)
-		if err != nil {
-			return 0, userError(err)
-		}
-		entry.mutations = append(entry.mutations, id)
-		inv := inverseOp{accountID: accountID, op: "modify", ids: changed, add: remove, remove: add}
-		switch op {
-		case "trash":
-			inv.op = "untrash"
-		case "untrash":
-			inv.op = "trash"
-		}
-		entry.inverse = append(entry.inverse, inv)
 	}
+	return s.finish(entry), nil
+}
+
+// finish starts the upload of an action's changes and makes it undoable.
+func (s *MailService) finish(entry undoEntry) int64 {
 	s.engine.FlushSoon(400 * time.Millisecond)
 	s.changed("messages", "labels")
-	if len(entry.inverse) == 0 {
-		return 0, nil
+	if len(entry.steps) == 0 {
+		return 0
 	}
-	return s.remember(entry), nil
+	return s.remember(entry)
+}
+
+// change applies one change to messages of an account, queues its upload and
+// notes what it did, message by message, in entry.
+func (s *MailService) change(entry *undoEntry, accountID, op string, ids, add, remove []string) error {
+	switch op {
+	case "trash":
+		// Gmail takes trashed mail out of the inbox as well.
+		add, remove = []string{"TRASH"}, []string{"INBOX"}
+	case "untrash":
+		add, remove = nil, []string{"TRASH"}
+	}
+	changes, err := s.store.ModifyLabels(accountID, ids, add, remove)
+	if err != nil || len(changes) == 0 {
+		return err
+	}
+	changed := make([]string, len(changes))
+	for i, c := range changes {
+		changed[i] = c.ID
+	}
+	id, err := s.store.Enqueue(store.Mutation{AccountID: accountID, Op: op, Payload: model.JSON{"ids": changed, "add": nonNil(add), "remove": nonNil(remove)}}, 0)
+	if err != nil {
+		return err
+	}
+	entry.steps = append(entry.steps, undoStep{accountID: accountID, mutation: id, changes: changes})
+	return nil
 }
 
 // ModifyThreads adds and removes labels on whole conversations: archive is
@@ -384,26 +415,62 @@ func (s *MailService) TrashThreads(threads []model.ThreadRef) (int64, error) {
 	return s.applyModify(byAccount, "trash", nil, nil)
 }
 
+// UntrashThreads moves conversations from Trash back to the inbox.
 func (s *MailService) UntrashThreads(threads []model.ThreadRef) (int64, error) {
-	byAccount, err := s.messageIDs(threads, true)
-	if err != nil {
-		return 0, userError(err)
+	entry := undoEntry{kind: "modify"}
+	for _, t := range threads {
+		msgs, err := s.store.ThreadMessages(t.AccountID, t.ThreadID, false)
+		if err != nil {
+			return 0, userError(err)
+		}
+		var ids, inbox []string
+		for _, m := range msgs {
+			if !slices.Contains(m.LabelIDs, "TRASH") {
+				continue
+			}
+			ids = append(ids, m.ID)
+			if !slices.Contains(m.LabelIDs, "DRAFT") && !slices.Contains(m.LabelIDs, "SENT") {
+				inbox = append(inbox, m.ID)
+			}
+		}
+		if err := s.change(&entry, t.AccountID, "untrash", ids, nil, nil); err != nil {
+			return 0, userError(err)
+		}
+		if err := s.change(&entry, t.AccountID, "modify", inbox, []string{"INBOX"}, nil); err != nil {
+			return 0, userError(err)
+		}
 	}
-	return s.applyModify(byAccount, "untrash", nil, nil)
+	return s.finish(entry), nil
 }
 
-// DeleteForever permanently deletes conversations. It can't be undone.
-func (s *MailService) DeleteForever(threads []model.ThreadRef) error {
-	byAccount, err := s.messageIDs(threads, true)
-	if err != nil {
-		return userError(err)
+// DeleteForever permanently deletes the messages of conversations that are in
+// Trash or Spam; labelID names one of the two, or neither for both. Other
+// messages of the same conversations stay. It can't be undone.
+func (s *MailService) DeleteForever(threads []model.ThreadRef, labelID string) error {
+	byAccount := map[string][]string{}
+	for _, t := range threads {
+		msgs, err := s.store.ThreadMessages(t.AccountID, t.ThreadID, false)
+		if err != nil {
+			return userError(err)
+		}
+		for _, m := range msgs {
+			for _, l := range []string{"TRASH", "SPAM"} {
+				if slices.Contains(m.LabelIDs, l) && (labelID == l || labelID != "TRASH" && labelID != "SPAM") {
+					byAccount[t.AccountID] = append(byAccount[t.AccountID], m.ID)
+					break
+				}
+			}
+		}
+	}
+	if len(byAccount) == 0 {
+		return errors.New("Only mail in Trash or Spam can be deleted forever")
 	}
 	for accountID, ids := range byAccount {
-		for _, id := range ids {
-			_ = s.store.DeleteMessage(accountID, id)
-		}
 		if _, err := s.store.Enqueue(store.Mutation{AccountID: accountID, Op: "delete", Payload: model.JSON{"ids": ids}}, 0); err != nil {
 			return userError(err)
+		}
+		for _, id := range ids {
+			_ = s.store.DeleteMessage(accountID, id)
 		}
 	}
 	s.engine.FlushSoon(300 * time.Millisecond)
@@ -437,30 +504,65 @@ func (s *MailService) Undo(token int64) error {
 		}
 		return nil
 	}
-	pending := map[int64]bool{}
-	for _, id := range e.mutations {
-		if _, ok, _ := s.store.CancelMutation(id); ok {
-			pending[id] = true
-		}
-	}
-	for i, inv := range e.inverse {
-		switch inv.op {
-		case "untrash":
-			_, _ = s.store.ModifyLabels(inv.accountID, inv.ids, nil, []string{"TRASH"})
-		case "trash":
-			_, _ = s.store.ModifyLabels(inv.accountID, inv.ids, []string{"TRASH"}, nil)
-		default:
-			_, _ = s.store.ModifyLabels(inv.accountID, inv.ids, inv.add, inv.remove)
-		}
-		if i < len(e.mutations) && pending[e.mutations[i]] {
-			continue // never uploaded; reverting locally is enough
-		}
-		if _, err := s.store.Enqueue(store.Mutation{AccountID: inv.accountID, Op: inv.op, Payload: model.JSON{"ids": inv.ids, "add": nonNil(inv.add), "remove": nonNil(inv.remove)}}, 0); err != nil {
+	for _, step := range slices.Backward(e.steps) {
+		if err := s.revert(step); err != nil {
 			return userError(err)
 		}
 	}
 	s.engine.FlushSoon(300 * time.Millisecond)
 	s.changed("messages", "labels")
+	return nil
+}
+
+// revert gives each message of a step back the labels it had.
+func (s *MailService) revert(step undoStep) error {
+	_, waiting, err := s.store.CancelMutation(step.mutation)
+	if err != nil {
+		return err
+	}
+	// Messages that changed in the same way go together.
+	type group struct{ ids, add, remove []string }
+	groups := map[string]*group{}
+	var order []string
+	for _, c := range step.changes {
+		key := strings.Join(c.Removed, ",") + "|" + strings.Join(c.Added, ",")
+		if groups[key] == nil {
+			groups[key] = &group{add: c.Removed, remove: c.Added}
+			order = append(order, key)
+		}
+		groups[key].ids = append(groups[key].ids, c.ID)
+	}
+	for _, key := range order {
+		g := groups[key]
+		if _, err := s.store.ModifyLabels(step.accountID, g.ids, g.add, g.remove); err != nil {
+			return err
+		}
+		if waiting {
+			continue // never uploaded; reverting locally is enough
+		}
+		// TRASH has its own requests.
+		upload := func(op string, add, remove []string) error {
+			_, err := s.store.Enqueue(store.Mutation{AccountID: step.accountID, Op: op, Payload: model.JSON{"ids": g.ids, "add": nonNil(add), "remove": nonNil(remove)}}, 0)
+			return err
+		}
+		isTrash := func(l string) bool { return l == "TRASH" }
+		add, remove := slices.DeleteFunc(slices.Clone(g.add), isTrash), slices.DeleteFunc(slices.Clone(g.remove), isTrash)
+		if slices.ContainsFunc(g.remove, isTrash) {
+			if err := upload("untrash", nil, nil); err != nil {
+				return err
+			}
+		}
+		if len(add)+len(remove) > 0 {
+			if err := upload("modify", add, remove); err != nil {
+				return err
+			}
+		}
+		if slices.ContainsFunc(g.add, isTrash) {
+			if err := upload("trash", nil, nil); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -473,7 +575,7 @@ func nonNil(v []string) []string {
 
 // ---- Composing --------------------------------------------------------------
 
-func (s *MailService) outgoing(in model.ComposeInput) (gmail.Outgoing, model.Account, error) {
+func (s *MailService) outgoing(ctx context.Context, in model.ComposeInput) (gmail.Outgoing, model.Account, error) {
 	acc, err := s.store.Account(in.AccountID)
 	if err != nil {
 		return gmail.Outgoing{}, acc, err
@@ -496,13 +598,45 @@ func (s *MailService) outgoing(in model.ComposeInput) (gmail.Outgoing, model.Acc
 		return out, acc, err
 	}
 	for _, a := range in.Attachments {
-		data, err := base64.StdEncoding.DecodeString(a.Data)
+		data, err := s.attachmentBytes(ctx, a)
 		if err != nil {
-			return out, acc, model.Invalid("The attachment %s couldn't be read", a.Name)
+			return out, acc, err
 		}
 		out.Attachments = append(out.Attachments, gmail.File{Name: a.Name, MimeType: a.MimeType, Data: data})
 	}
 	return out, acc, nil
+}
+
+// attachmentBytes reads an attachment of a message being written: a file
+// picked in the composer, or one from a forwarded mail or a reopened draft.
+// The latter are kept on disk, because Gmail replaces a draft's message, and
+// with it the originals, at every save.
+func (s *MailService) attachmentBytes(ctx context.Context, a model.AttachmentInput) ([]byte, error) {
+	if a.AttachmentID == "" {
+		data, err := base64.StdEncoding.DecodeString(a.Data)
+		if err != nil {
+			return nil, model.Invalid("The attachment %s couldn't be read", a.Name)
+		}
+		return data, nil
+	}
+	dir := paths.ComposeAttachments(s.dataDir)
+	key := sha256.Sum256([]byte(a.AccountID + "\x00" + a.MessageID + "\x00" + a.AttachmentID))
+	file := filepath.Join(dir, hex.EncodeToString(key[:]))
+	if data, err := os.ReadFile(file); err == nil {
+		return data, nil
+	}
+	data, err := s.engine.Attachment(ctx, a.AccountID, a.MessageID, a.AttachmentID)
+	if err != nil {
+		return nil, model.Invalid("The attachment %s couldn't be downloaded: %s", a.Name, userError(err))
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	tmp := fmt.Sprintf("%s.%d", file, time.Now().UnixNano())
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return nil, err
+	}
+	return data, os.Rename(tmp, file)
 }
 
 // reconnectFirst refuses mail while the account can't send, so the message
@@ -513,11 +647,11 @@ func reconnectFirst(acc model.Account) error {
 
 // Send queues a message. It goes out once the undo delay has passed; Undo
 // with the returned token cancels it.
-func (s *MailService) Send(in model.ComposeInput) (int64, error) {
+func (s *MailService) Send(ctx context.Context, in model.ComposeInput) (int64, error) {
 	if err := in.Validate(); err != nil {
 		return 0, userError(err)
 	}
-	out, acc, err := s.outgoing(in)
+	out, acc, err := s.outgoing(ctx, in)
 	if err != nil {
 		return 0, userError(err)
 	}
@@ -542,7 +676,11 @@ func (s *MailService) Send(in model.ComposeInput) (int64, error) {
 
 // SaveDraft saves the message to Gmail's Drafts and returns the draft id.
 func (s *MailService) SaveDraft(ctx context.Context, in model.ComposeInput) (string, error) {
-	out, acc, err := s.outgoing(in)
+	if err := model.CheckAttachments(in.Attachments); err != nil {
+		return "", userError(err)
+	}
+	in = draftable(in)
+	out, acc, err := s.outgoing(ctx, in)
 	if err != nil {
 		return "", userError(err)
 	}
@@ -557,6 +695,21 @@ func (s *MailService) SaveDraft(ctx context.Context, in model.ComposeInput) (str
 	return id, userError(err)
 }
 
+// draftable drops recipients that aren't complete addresses yet, so a draft
+// can be saved while one is being typed.
+func draftable(in model.ComposeInput) model.ComposeInput {
+	for _, list := range []*[]string{&in.To, &in.Cc, &in.Bcc} {
+		kept := []string{}
+		for _, v := range *list {
+			if ok, err := model.NormalizeRecipients([]string{v}); err == nil {
+				kept = append(kept, ok...)
+			}
+		}
+		*list = kept
+	}
+	return in
+}
+
 func (s *MailService) DiscardDraft(ctx context.Context, accountID, draftID string) error {
 	if draftID == "" {
 		return nil
@@ -564,7 +717,7 @@ func (s *MailService) DiscardDraft(ctx context.Context, accountID, draftID strin
 	if err := s.engine.DeleteDraft(ctx, accountID, draftID); err != nil {
 		return userError(err)
 	}
-	s.engine.SyncSoon()
+	s.changed("messages")
 	return nil
 }
 
@@ -601,9 +754,41 @@ func (s *MailService) SaveAttachment(ctx context.Context, accountID, messageID, 
 
 // OpenPath opens a downloaded file with the system's default app.
 func (s *MailService) OpenPath(path string) error {
-	if !strings.HasPrefix(filepath.Clean(path), filepath.Clean(paths.Downloads())) {
+	rel, err := filepath.Rel(paths.Downloads(), path)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
 		return errors.New("Only downloaded files can be opened")
 	}
+	return openFile(path)
+}
+
+// OpenQueueAttachment opens a copy of a file attached to a queued message, so
+// it can be checked before approving.
+func (s *MailService) OpenQueueAttachment(id, path string) error {
+	item, err := s.store.QueueItem(id)
+	if err != nil {
+		return userError(err)
+	}
+	i := slices.IndexFunc(item.Attachments, func(a model.AttachmentInput) bool { return a.Path == path })
+	if path == "" || i < 0 {
+		return errors.New("That attachment is no longer part of the message")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return errors.New("The stored copy of that attachment is missing")
+	}
+	// A read-only copy: what was approved can't change by looking at it.
+	dir, err := os.MkdirTemp("", "claymail-preview-*")
+	if err != nil {
+		return err
+	}
+	copied := filepath.Join(dir, filepath.Base(item.Attachments[i].Name))
+	if err := os.WriteFile(copied, data, 0o400); err != nil {
+		return err
+	}
+	return openFile(copied)
+}
+
+func openFile(path string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
@@ -623,11 +808,18 @@ func (s *MailService) ListQueue(statuses []string) ([]model.QueueItem, error) {
 	return items, userError(err)
 }
 
-// ApproveQueueItem sends a pending (or edited, rejected) item. It returns an
-// undo token; the send waits for the undo delay like any other.
-func (s *MailService) ApproveQueueItem(id string) (int64, error) {
-	item, err := s.store.TransitionQueue(id, store.QueueTransition{To: model.QueueSending, From: []string{model.QueuePending, model.QueueRejected}})
+// ApproveQueueItem sends a pending (or edited, rejected) item. revision is the
+// one the user looked at; a newer one isn't sent. It returns an undo token; the
+// send waits for the undo delay like any other.
+func (s *MailService) ApproveQueueItem(id string, revision int) (int64, error) {
+	if revision <= 0 {
+		return 0, errors.New("Open the draft before approving it")
+	}
+	item, err := s.store.TransitionQueue(id, store.QueueTransition{To: model.QueueSending, From: []string{model.QueuePending, model.QueueRejected}, Revision: revision})
 	if err != nil {
+		if errors.Is(err, store.ErrRevised) {
+			s.changed("queue")
+		}
 		return 0, userError(err)
 	}
 	fail := func(err error) (int64, error) {
@@ -675,9 +867,9 @@ func (s *MailService) RejectQueueItem(id, feedback string) (model.QueueItem, err
 	return item, userError(err)
 }
 
-// UpdateQueueItem saves the user's edits to a pending or rejected item.
-// Attachments with Data are new; those with Path are kept.
-func (s *MailService) UpdateQueueItem(id string, in model.QueueInput) (model.QueueItem, error) {
+// UpdateQueueItem saves the user's edits to the given revision of a pending or
+// rejected item. Attachments with Data are new; those with Path are kept.
+func (s *MailService) UpdateQueueItem(id string, revision int, in model.QueueInput) (model.QueueItem, error) {
 	cur, err := s.store.QueueItem(id)
 	if err != nil {
 		return cur, userError(err)
@@ -695,18 +887,27 @@ func (s *MailService) UpdateQueueItem(id string, in model.QueueInput) (model.Que
 	if in.Bcc, err = model.NormalizeRecipients(in.Bcc); err != nil {
 		return cur, userError(err)
 	}
-	var atts []model.AttachmentInput
+	if err := model.CheckAttachments(in.Attachments); err != nil {
+		return cur, userError(err)
+	}
+	var atts, added []model.AttachmentInput
+	saved := false
+	defer func() {
+		if !saved {
+			agentq.RemoveUnused(added, nil)
+		}
+	}()
 	for _, a := range in.Attachments {
 		if a.Data != "" {
 			data, err := base64.StdEncoding.DecodeString(a.Data)
 			if err != nil {
 				return cur, errors.New("An attachment couldn't be read")
 			}
-			saved, err := agentq.WriteAttachment(s.dataDir, id, a.Name, data)
+			file, err := agentq.WriteAttachment(s.dataDir, id, a.Name, data)
 			if err != nil {
 				return cur, userError(err)
 			}
-			atts = append(atts, saved)
+			atts, added = append(atts, file), append(added, file)
 			continue
 		}
 		for _, existing := range cur.Attachments {
@@ -720,8 +921,12 @@ func (s *MailService) UpdateQueueItem(id string, in model.QueueInput) (model.Que
 	if err := in.Validate(); err != nil {
 		return cur, userError(err)
 	}
-	item, err := s.store.UpdateQueueContent(id, in, acc.Email, model.QueuePending, model.QueueRejected)
+	item, err := s.store.UpdateQueueContent(id, in, acc.Email, store.QueueEdit{Revision: revision})
 	if err == nil {
+		saved = true
+		agentq.RemoveUnused(cur.Attachments, item.Attachments)
+	}
+	if err == nil || errors.Is(err, store.ErrRevised) {
 		s.changed("queue")
 	}
 	return item, userError(err)
@@ -762,7 +967,7 @@ func (s *MailService) DeleteQueueItem(id string) error {
 	if err := s.store.DeleteQueueItem(id); err != nil {
 		return userError(err)
 	}
-	if item.Status == model.QueueDiscarded {
+	if item.Status == model.QueueDiscarded || item.Status == model.QueueSent {
 		_ = os.RemoveAll(paths.QueueAttachments(s.dataDir, id))
 	}
 	s.changed("queue")
@@ -943,6 +1148,19 @@ func (s *MailService) ImportOAuthClientFile(contents string) (model.OAuthConfigu
 	return s.UpdateGoogleOAuthConfiguration(file.Installed.ClientID, file.Installed.ClientSecret)
 }
 
+// ---- Mail cache -------------------------------------------------------------
+
+// CacheSize is how many bytes of mail content are stored on this computer.
+func (s *MailService) CacheSize() (int64, error) {
+	n, err := s.store.CacheSize()
+	return n, userError(err)
+}
+
+// ClearCache drops the stored content. Messages download again when opened.
+func (s *MailService) ClearCache() error {
+	return userError(s.store.ClearBodies())
+}
+
 // ---- CLI --------------------------------------------------------------------
 
 const cliName = "claymail"
@@ -970,13 +1188,60 @@ func (s *MailService) CLIInfo() model.CLIInfo {
 			info.Path, info.Found = p, true
 		}
 	}
-	if _, err := os.Lstat(info.InstallPath); err == nil {
-		info.Installed = true
+	if link, err := os.Lstat(info.InstallPath); err == nil {
+		there, err := os.Stat(info.InstallPath)
+		cli, cerr := os.Stat(info.Path)
+		info.Installed = err == nil && cerr == nil && os.SameFile(there, cli)
+		info.Broken = err != nil
+		if cerr == nil && s.isCLICopy(info.InstallPath) {
+			info.Installed = sameContent(info.InstallPath, info.Path)
+		} else {
+			info.Blocked = !info.Installed && link.Mode()&os.ModeSymlink == 0
+		}
 	}
 	return info
 }
 
-// InstallCLI links the CLI into ~/.local/bin.
+// inAppImage says whether the app runs from an AppImage. Those are mounted at
+// another path each time, so a link to a file inside would soon point nowhere.
+func inAppImage() bool { return runtime.GOOS == "linux" && os.Getenv("APPIMAGE") != "" }
+
+// cliCopyFile remembers the checksum of the CLI copied out of an AppImage, to
+// tell that copy from somebody else's file when it has to be replaced.
+func (s *MailService) cliCopyFile() string { return filepath.Join(s.dataDir, "cli-copy") }
+
+func (s *MailService) isCLICopy(path string) bool {
+	want, err := os.ReadFile(s.cliCopyFile())
+	if err != nil {
+		return false
+	}
+	have, err := os.ReadFile(path)
+	return err == nil && checksum(have) == string(want)
+}
+
+func checksum(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func sameContent(a, b string) bool {
+	x, errX := os.ReadFile(a)
+	y, errY := os.ReadFile(b)
+	return errX == nil && errY == nil && bytes.Equal(x, y)
+}
+
+func (s *MailService) copyCLI(from, to string) error {
+	data, err := os.ReadFile(from)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(s.cliCopyFile(), []byte(checksum(data)), 0o600); err != nil {
+		return err
+	}
+	return os.WriteFile(to, data, 0o755)
+}
+
+// InstallCLI links the CLI into ~/.local/bin, or copies it from an AppImage.
 func (s *MailService) InstallCLI() (model.CLIInfo, error) {
 	info := s.CLIInfo()
 	if !info.Found {
@@ -985,14 +1250,23 @@ func (s *MailService) InstallCLI() (model.CLIInfo, error) {
 	if runtime.GOOS == "windows" {
 		return info, errors.New("On Windows, add the app's folder to PATH instead")
 	}
-	if info.Path == info.InstallPath {
+	if info.Installed {
 		return info, nil
+	}
+	if info.Blocked {
+		return info, fmt.Errorf("There's already another file at %s. Move or rename it, then try again.", info.InstallPath)
 	}
 	if err := os.MkdirAll(filepath.Dir(info.InstallPath), 0o755); err != nil {
 		return info, err
 	}
-	_ = os.Remove(info.InstallPath)
-	if err := os.Symlink(info.Path, info.InstallPath); err != nil {
+	if err := os.Remove(info.InstallPath); err != nil && !os.IsNotExist(err) { // an older link
+		return info, err
+	}
+	install := os.Symlink
+	if inAppImage() {
+		install = s.copyCLI
+	}
+	if err := install(info.Path, info.InstallPath); err != nil {
 		return info, err
 	}
 	return s.CLIInfo(), nil
@@ -1009,4 +1283,7 @@ func (s *MailService) OpenURL(link string) error {
 	return s.desktop.OpenURL(link)
 }
 
-func (s *MailService) AppVersion() string { return version }
+// LaunchLink returns the mailto: link the app was started with, once.
+func (s *MailService) LaunchLink() string { return s.desktop.takeLink() }
+
+func (s *MailService) AppVersion() string { return version.String }

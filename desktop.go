@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/Jishnu-Prasad888/my-mail/internal/model"
 	"github.com/Jishnu-Prasad888/my-mail/internal/store"
+	"github.com/Jishnu-Prasad888/my-mail/internal/syncer"
 )
 
 const autostartID = "clay-mail"
@@ -29,6 +31,54 @@ type Desktop struct {
 	quitting        atomic.Bool
 	queueItem       *application.MenuItem
 	trayMenu        *application.Menu
+
+	engine    *syncer.Engine
+	drainOnce sync.Once
+
+	linkMu sync.Mutex
+	link   string // a mailto: link the window hasn't picked up yet
+}
+
+// mailtoArg finds a mailto: link among launch arguments.
+func mailtoArg(args []string) string {
+	for _, a := range args {
+		if len(a) > 7 && strings.EqualFold(a[:7], "mailto:") {
+			return a
+		}
+	}
+	return ""
+}
+
+// openLink hands a mailto: link to the window, which may still be starting.
+func (d *Desktop) openLink(link string) {
+	d.linkMu.Lock()
+	d.link = link
+	d.linkMu.Unlock()
+	d.Emit("open-target", map[string]any{"kind": "compose"})
+}
+
+func (d *Desktop) takeLink() string {
+	d.linkMu.Lock()
+	defer d.linkMu.Unlock()
+	link := d.link
+	d.link = ""
+	return link
+}
+
+// drain sends what is waiting before the app quits, also mail in its undo
+// delay, and tells the user if some of it has to wait for the next launch.
+func (d *Desktop) drain() {
+	d.drainOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if n := d.engine.Drain(ctx); n > 0 {
+			title := "A message wasn't sent yet"
+			if n > 1 {
+				title = fmt.Sprintf("%d messages weren't sent yet", n)
+			}
+			d.Notify("unsent", title, "Clay Mail sends them when you open it again.", map[string]any{"kind": "inbox"})
+		}
+	})
 }
 
 func (d *Desktop) Emit(name string, data any) {
@@ -166,11 +216,15 @@ func (n notifier) NewMail(account model.Account, msgs []model.Message) {
 	}
 }
 
-func (n notifier) SendFailed(subject, message string) {
+func (n notifier) SendFailed(subject, message, queueID string) {
 	if subject == "" {
 		subject = "(no subject)"
 	}
-	n.d.Notify("send-failed-"+fmt.Sprint(time.Now().UnixNano()), "Couldn't send “"+truncate(subject, 60)+"”", message, map[string]any{"kind": "drafts"})
+	target := map[string]any{"kind": "drafts"}
+	if queueID != "" {
+		target = map[string]any{"kind": "queue", "id": queueID}
+	}
+	n.d.Notify("send-failed-"+fmt.Sprint(time.Now().UnixNano()), "Couldn't send “"+truncate(subject, 60)+"”", message, target)
 	n.d.Emit("app-error", "Couldn't send “"+subject+"”: "+message)
 }
 
@@ -193,7 +247,7 @@ func watchQueue(ctx context.Context, st *store.Store, d *Desktop) {
 			return
 		}
 		prefs, _ := st.Preferences()
-		if !prefs.NotifyQueue {
+		if !prefs.NotificationsEnabled || !prefs.NotifyQueue {
 			return
 		}
 		if len(items) > 2 {

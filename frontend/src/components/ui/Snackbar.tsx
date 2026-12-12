@@ -2,35 +2,47 @@ import { useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type { Toast } from '../../hooks/useToasts';
 
-export function Snackbar({
+/** The notices on screen, one below the other. */
+export function Snackbars({
+  toasts,
+  onHide,
+}: {
+  toasts: readonly Toast[];
+  onHide: (id: number) => void;
+}) {
+  return (
+    <div className="snackbars" role="status" aria-live="polite">
+      {toasts.map((toast) => (
+        // Keyed, so a pause or the time left never carries over to the next.
+        <Snackbar key={toast.id} toast={toast} onHide={onHide} />
+      ))}
+    </div>
+  );
+}
+
+function Snackbar({
   toast,
   onHide,
 }: {
-  toast?: Toast;
+  toast: Toast;
   onHide: (id: number) => void;
 }) {
   const [hovered, setHovered] = useState(false);
-  const remaining = useRef(0);
+  const remaining = useRef(toast.duration ?? (toast.action ? 7000 : 4500));
+  // A pinned notice ends with the undo it offers; waiting doesn't extend that.
+  const paused = hovered && !toast.pinned;
   useEffect(() => {
-    if (!toast) return;
-    remaining.current = toast.duration ?? (toast.action ? 7000 : 4500);
-  }, [toast]);
-  useEffect(() => {
-    if (!toast || hovered) return;
+    if (paused) return;
     const started = Date.now();
     const timer = setTimeout(() => onHide(toast.id), remaining.current);
     return () => {
       clearTimeout(timer);
       remaining.current -= Date.now() - started;
     };
-  }, [toast, hovered, onHide]);
-  if (!toast) return null;
+  }, [toast.id, paused, onHide]);
   return (
     <div
-      key={toast.id}
       className="snackbar"
-      role="status"
-      aria-live="polite"
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
     >

@@ -4,15 +4,19 @@ import type { Address } from '../domain';
 import {
   displayName,
   formatAddress,
+  hasSeparator,
   isEmail,
   parseAddress,
+  splitAddresses,
 } from '../lib/format';
 import { ipc } from '../lib/ipc';
 
 type RecipientFieldProps = {
   label: string;
   value: readonly string[];
-  onChange: (value: string[]) => void;
+  /** What is typed but not a chip yet. */
+  text: string;
+  onChange: (value: string[], text: string) => void;
   autoFocus?: boolean;
   trailing?: React.ReactNode;
 };
@@ -21,56 +25,65 @@ type RecipientFieldProps = {
 export function RecipientField({
   label,
   value,
+  text,
   onChange,
   autoFocus,
   trailing,
 }: RecipientFieldProps) {
-  const [draft, setDraft] = useState('');
-  const [suggestions, setSuggestions] = useState<Address[]>([]);
-  const [highlight, setHighlight] = useState(0);
+  const [found, setFound] = useState<{ query: string; people: Address[] }>({
+    query: '',
+    people: [],
+  });
+  const [highlight, setHighlight] = useState(-1);
   const input = useRef<HTMLInputElement>(null);
   const listId = useId();
-  const shown = draft.trim() ? suggestions : [];
+  const typed = text.trim();
+  const shown = typed
+    ? found.people.filter(
+        (a) =>
+          !value.some(
+            (v) =>
+              parseAddress(v).email.toLowerCase() === a.email.toLowerCase(),
+          ),
+      )
+    : [];
+  // A complete address is meant as typed, and suggestions for an earlier text
+  // may be someone else: then nothing is preselected.
+  const preselect = found.query === typed && !isEmail(typed);
+  const picked = highlight >= 0 ? highlight : preselect ? 0 : -1;
+  const current = shown[picked] as Address | undefined;
 
   useEffect(() => {
-    const query = draft.trim();
+    const query = typed;
     if (!query) return;
     let live = true;
     const timer = setTimeout(() => {
-      void ipc.contacts(query).then((found) => {
-        if (!live) return;
-        setSuggestions(
-          found.filter(
-            (a) =>
-              !value.some(
-                (v) =>
-                  parseAddress(v).email.toLowerCase() === a.email.toLowerCase(),
-              ),
-          ),
-        );
-        setHighlight(0);
-      });
+      ipc.contacts(query).then(
+        (people) => {
+          if (!live) return;
+          setFound({ query, people });
+          setHighlight(-1);
+        },
+        () => undefined,
+      );
     }, 120);
     return () => {
       live = false;
       clearTimeout(timer);
     };
-  }, [draft, value]);
+  }, [typed]);
 
-  const commit = (text: string) => {
-    const parts = text
-      .split(/[,;\n]/)
-      .map((p) => p.trim())
-      .filter(Boolean);
-    if (parts.length === 0) return;
-    onChange([...value, ...parts]);
-    setDraft('');
-    setSuggestions([]);
+  const close = () => {
+    setFound({ query: '', people: [] });
+    setHighlight(-1);
+  };
+  const commit = (entered: string) => {
+    onChange([...value, ...splitAddresses(entered)], '');
+    close();
   };
   const pick = (address: Address) => {
-    onChange([...value, formatAddress(address)]);
-    setDraft('');
-    setSuggestions([]);
+    onChange([...value, formatAddress(address)], '');
+    close();
     input.current?.focus();
   };
 
@@ -94,7 +107,10 @@ export function RecipientField({
                 aria-label={`Remove ${address.email}`}
                 onClick={(event) => {
                   event.stopPropagation();
-                  onChange(value.filter((_, i) => i !== index));
+                  onChange(
+                    value.filter((_, i) => i !== index),
+                    text,
+                  );
                 }}
               >
                 <X size={12} />
@@ -108,19 +124,26 @@ export function RecipientField({
           role="combobox"
           aria-expanded={shown.length > 0}
           aria-controls={listId}
+          aria-activedescendant={
+            current ? `${listId}-${String(picked)}` : undefined
+          }
           aria-autocomplete="list"
+          autoComplete="off"
+          spellCheck={false}
           autoFocus={autoFocus}
-          value={draft}
+          value={text}
           onChange={(event) => {
-            const text = event.target.value;
-            if (/[,;]/.test(text)) commit(text);
-            else setDraft(text);
+            const next = event.target.value;
+            setHighlight(-1);
+            if (hasSeparator(next)) commit(next);
+            else onChange([...value], next);
           }}
           onPaste={(event) => {
-            const text = event.clipboardData.getData('text');
-            if (/[,;\n]/.test(text)) {
+            const pasted = event.clipboardData.getData('text').trim();
+            // Pasted into text being edited: leave that to the browser.
+            if (!typed && hasSeparator(pasted)) {
               event.preventDefault();
-              commit(draft + text);
+              commit(pasted);
             }
           }}
           onKeyDown={(event) => {
@@ -130,36 +153,33 @@ export function RecipientField({
             ) {
               event.preventDefault();
               setHighlight(
-                (h) =>
-                  (h + (event.key === 'ArrowDown' ? 1 : -1) + shown.length) %
-                  shown.length,
+                event.key === 'ArrowDown'
+                  ? (picked + 1) % shown.length
+                  : (Math.max(picked, 0) - 1 + shown.length) % shown.length,
               );
+            } else if (event.ctrlKey || event.metaKey) {
+              return;
             } else if (
-              (event.key === 'Enter' || event.key === 'Tab') &&
-              shown.length &&
-              draft
+              (event.key === 'Enter' ||
+                (event.key === 'Tab' && !event.shiftKey)) &&
+              current
             ) {
               event.preventDefault();
-              pick(shown[highlight]);
-            } else if (
-              (event.key === 'Enter' || event.key === 'Tab') &&
-              draft.trim()
-            ) {
-              if (event.key === 'Enter') event.preventDefault();
-              commit(draft);
-            } else if (event.key === 'Backspace' && !draft && value.length) {
-              onChange(value.slice(0, -1));
+              pick(current);
+            } else if (event.key === 'Enter') {
+              event.preventDefault();
+              if (typed) commit(text);
+            } else if (event.key === 'Backspace' && !text && value.length) {
+              onChange(value.slice(0, -1), '');
             } else if (event.key === 'Escape' && shown.length) {
               event.stopPropagation();
-              setSuggestions([]);
+              close();
             }
           }}
           onBlur={() => {
-            // Let a click on a suggestion land first.
-            setTimeout(() => {
-              if (draft.trim()) commit(draft);
-              setSuggestions([]);
-            }, 150);
+            // Clicking a suggestion keeps the focus here, so this is leaving.
+            if (typed) commit(text);
+            else close();
           }}
         />
       </span>
@@ -169,8 +189,9 @@ export function RecipientField({
           {shown.map((address, index) => (
             <li
               key={address.email}
+              id={`${listId}-${String(index)}`}
               role="option"
-              aria-selected={index === highlight}
+              aria-selected={index === picked}
               onMouseDown={(event) => {
                 event.preventDefault();
                 pick(address);

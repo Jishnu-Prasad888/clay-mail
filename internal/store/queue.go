@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -118,23 +119,71 @@ func (s *Store) QueueItems(statuses ...string) ([]model.QueueItem, error) {
 	return out, rows.Err()
 }
 
-// UpdateQueueContent replaces an item's content. It only applies while the
-// item is in one of the allowed statuses, so an approved message can't be
-// changed under the sender.
-func (s *Store) UpdateQueueContent(id string, in model.QueueInput, fromEmail string, allowed ...string) (model.QueueItem, error) {
-	args := []any{in.AccountID, fromEmail, mustJSON(nonNil(in.To)), mustJSON(nonNil(in.Cc)), mustJSON(nonNil(in.Bcc)), in.Subject,
-		in.BodyText, in.BodyHTML, mustJSON(nonNilAtt(in.Attachments)), now(), id}
-	q := `UPDATE agent_queue SET account_id=?, from_email=?, to_json=?, cc_json=?, bcc_json=?, subject=?, body_text=?, body_html=?,
-		attachments_json=?, updated_at=?, revision=revision+1, error='' WHERE id=?`
-	q, args = withStatuses(q, args, allowed)
+// QueueEdit says how UpdateQueueContent applies.
+type QueueEdit struct {
+	// Revision is the version the edit is based on; 0 takes any.
+	Revision int
+	// Resubmit puts the item back up for approval, with a new note if given.
+	Resubmit bool
+	Note     *string
+}
+
+// ErrRevised tells that an item changed since it was shown.
+var ErrRevised = model.Invalid("This draft changed in the meantime. Look at the new version first.")
+
+// UpdateQueueContent replaces a pending or rejected item's content in one
+// step, so an approved message can't be changed under the sender. A reply
+// moved to another account leaves its conversation, which only the first
+// account has.
+func (s *Store) UpdateQueueContent(id string, in model.QueueInput, fromEmail string, edit QueueEdit) (model.QueueItem, error) {
+	var sets []string
+	var args []any
+	for _, col := range []string{"thread_id", "in_reply_to", "references_hdr", "reply_to_id"} {
+		sets, args = append(sets, col+"=CASE WHEN account_id=? THEN "+col+" ELSE '' END"), append(args, in.AccountID)
+	}
+	for _, v := range []struct {
+		col   string
+		value any
+	}{
+		{"account_id", in.AccountID}, {"from_email", fromEmail},
+		{"to_json", mustJSON(nonNil(in.To))}, {"cc_json", mustJSON(nonNil(in.Cc))}, {"bcc_json", mustJSON(nonNil(in.Bcc))},
+		{"subject", in.Subject}, {"body_text", in.BodyText}, {"body_html", in.BodyHTML},
+		{"attachments_json", mustJSON(nonNilAtt(in.Attachments))}, {"updated_at", now()},
+	} {
+		sets, args = append(sets, v.col+"=?"), append(args, v.value)
+	}
+	sets = append(sets, "revision=revision+1", "error=''")
+	if edit.Resubmit {
+		sets = append(sets, "status='pending'", "notified=0")
+	}
+	if edit.Note != nil {
+		sets, args = append(sets, "note=?"), append(args, *edit.Note)
+	}
+	return s.updateQueue(id, sets, args, edit.Revision, model.QueuePending, model.QueueRejected)
+}
+
+// updateQueue changes an item that is in one of the allowed statuses and, if
+// revision isn't 0, still at that revision.
+func (s *Store) updateQueue(id string, sets []string, args []any, revision int, allowed ...string) (model.QueueItem, error) {
+	q, args := withStatuses("UPDATE agent_queue SET "+strings.Join(sets, ", ")+" WHERE id=?", append(args, id), allowed)
+	if revision != 0 {
+		q, args = q+" AND revision=?", append(args, revision)
+	}
 	res, err := s.db.Exec(q, args...)
 	if err != nil {
 		return model.QueueItem{}, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.QueueItem{}, s.transitionError(id)
+	if n, _ := res.RowsAffected(); n > 0 {
+		return s.QueueItem(id)
 	}
-	return s.QueueItem(id)
+	cur, err := s.QueueItem(id)
+	if err != nil {
+		return cur, err
+	}
+	if revision != 0 && cur.Revision != revision && (len(allowed) == 0 || slices.Contains(allowed, cur.Status)) {
+		return cur, ErrRevised
+	}
+	return model.QueueItem{}, s.transitionError(id)
 }
 
 func withStatuses(q string, args []any, allowed []string) (string, []any) {
@@ -150,8 +199,10 @@ func withStatuses(q string, args []any, allowed []string) (string, []any) {
 
 // QueueTransition moves an item to status `to` if it is in one of `from`.
 type QueueTransition struct {
-	To       string
-	From     []string
+	To   string
+	From []string
+	// Revision is the version that was looked at; 0 takes any.
+	Revision int
 	Feedback *string
 	Error    *string
 	SentID   *string
@@ -180,16 +231,7 @@ func (s *Store) TransitionQueue(id string, t QueueTransition) (model.QueueItem, 
 	if t.To == model.QueuePending {
 		sets = append(sets, "notified=0")
 	}
-	args = append(args, id)
-	q, args := withStatuses("UPDATE agent_queue SET "+strings.Join(sets, ", ")+" WHERE id=?", args, t.From)
-	res, err := s.db.Exec(q, args...)
-	if err != nil {
-		return model.QueueItem{}, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return model.QueueItem{}, s.transitionError(id)
-	}
-	return s.QueueItem(id)
+	return s.updateQueue(id, sets, args, t.Revision, t.From...)
 }
 
 func (s *Store) transitionError(id string) error {
@@ -255,7 +297,14 @@ func (s *Store) UnnotifiedPending() ([]model.QueueItem, error) {
 	return out, nil
 }
 
-// QueueItemsSending lists items stuck in "sending", e.g. after a crash.
-func (s *Store) QueueItemsSending() ([]model.QueueItem, error) {
-	return s.QueueItems(model.QueueSending)
+// RecoverSending returns items left in "sending" without a message waiting to
+// go out, which a crash can cause, to the queue. It returns how many.
+func (s *Store) RecoverSending() (int64, error) {
+	res, err := s.db.Exec(`UPDATE agent_queue SET status='pending', notified=1, updated_at=?,
+		error='Clay Mail stopped while this was being sent. It may have gone out already, so check Sent before approving it again.'
+		WHERE status='sending' AND id NOT IN (SELECT COALESCE(json_extract(payload,'$.queueId'),'') FROM mutations WHERE op='send')`, now())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

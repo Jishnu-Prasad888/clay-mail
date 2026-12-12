@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   Account,
   AppSnapshot,
-  ComposeInput,
+  AttachmentInput,
   Label,
   Message,
   OpenTarget,
@@ -10,6 +10,7 @@ import type {
   QueueItem,
   QueueInput,
   QueueStatus,
+  SearchPage,
   Thread,
   ThreadRef,
   ThreadSummary,
@@ -31,22 +32,29 @@ import {
   SignInDialog,
 } from './components/signin/SignIn';
 import { useSignIn } from './components/signin/useSignIn';
-import { Snackbar } from './components/ui/Snackbar';
+import { Snackbars } from './components/ui/Snackbar';
+import { hasOpenLayer } from './components/ui/layers';
 import { resolveTheme, useAppearance } from './hooks/useAppearance';
 import { useMediaQuery } from './hooks/useMediaQuery';
 import { useToasts } from './hooks/useToasts';
 import {
   editDraft,
+  inConversation,
   newDraft,
+  reopened,
   replyDraft,
+  toInput,
   type ComposeDraft,
 } from './lib/compose';
 import { errorMessage } from './lib/error';
 import { ipc } from './lib/ipc';
+import { keyTaken } from './lib/keys';
 import { FOLDERS, labelCount, labelName } from './lib/labels';
-import { htmlToText } from './lib/text';
+import { parseMailto, type MailtoLink } from './lib/mailto';
 
 const PAGE_SIZE = 50;
+/** How many more results an account is asked for at a time. */
+const SEARCH_STEP = 100;
 const MAX_COMPOSERS = 3;
 const QUEUE_STATUSES: Record<QueueTab, QueueStatus[]> = {
   pending: ['pending', 'sending'],
@@ -59,6 +67,8 @@ type ListState = {
   total: number;
   moreRemote: boolean;
   loading: boolean;
+  /** Search only: accounts whose results come from this computer. */
+  local?: SearchPage['local'];
 };
 
 type OpenThread = { accountId: string; threadId: string };
@@ -81,21 +91,18 @@ function useSystemDark() {
   return dark;
 }
 
-function toInput(draft: ComposeDraft): ComposeInput {
-  return {
-    accountId: draft.accountId,
-    to: draft.to,
-    cc: draft.cc,
-    bcc: draft.bcc,
-    subject: draft.subject,
-    html: draft.html,
-    text: htmlToText(draft.html),
-    attachments: draft.attachments,
-    threadId: draft.threadId,
-    inReplyTo: draft.inReplyTo,
-    references: draft.references,
-    draftId: draft.draftId,
-  };
+/** Names what a view lists; the same key needs no new list. */
+function keyOf(view: View): string {
+  switch (view.page) {
+    case 'mail':
+      return `mail:${view.accountId}:${view.labelId}`;
+    case 'search':
+      return `search:${view.accountId}:${view.query}`;
+    case 'queue':
+      return `queue:${view.tab}`;
+    default:
+      return view.page;
+  }
 }
 
 /** Where a thread leaves the current list after an action. */
@@ -170,6 +177,10 @@ export function App() {
   const [threadLoading, setThreadLoading] = useState(false);
   const [threadError, setThreadError] = useState<string>();
   const [composers, setComposers] = useState<ComposeDraft[]>([]);
+  // Composers that are being sent, or saved before they close.
+  const [busy, setBusy] = useState<ReadonlyMap<number, 'sending' | 'closing'>>(
+    new Map(),
+  );
   const [savingDrafts, setSavingDrafts] = useState<ReadonlySet<number>>(
     new Set(),
   );
@@ -182,7 +193,10 @@ export function App() {
   const [focusSearch, setFocusSearch] = useState(0);
   const [confirmDelete, setConfirmDelete] = useState<readonly ThreadRef[]>();
   const [reconnecting, setReconnecting] = useState<string>();
-  const { toast, show, hide } = useToasts();
+  const { toasts, show, hide } = useToasts();
+  // Where to go once the user has given up unsaved edits to a queued draft.
+  const [leaving, setLeaving] = useState<View>();
+  const unsavedEdit = useRef(false);
   const systemDark = useSystemDark();
 
   const preferences = snapshot?.preferences;
@@ -217,6 +231,15 @@ export function App() {
     void ipc.appVersion().then(setVersion, () => undefined);
   }, [refreshSnapshot]);
 
+  // The rows on screen. Search results arrive at once and are paged here.
+  const pageThreads = useMemo(
+    () =>
+      view.page === 'search'
+        ? list.threads.slice(offset, offset + PAGE_SIZE)
+        : list.threads,
+    [view.page, list.threads, offset],
+  );
+
   // The newest state, for event handlers and keyboard shortcuts.
   const live = useRef({
     view,
@@ -229,6 +252,8 @@ export function App() {
     snapshot,
     offset,
     compose: (): void => undefined,
+    launch: (): void => undefined,
+    pageThreads: [] as readonly ThreadSummary[],
   });
   useEffect(() => {
     live.current = {
@@ -242,11 +267,15 @@ export function App() {
       composers,
       snapshot,
       offset,
+      pageThreads,
     };
   });
 
   // ---- Lists ---------------------------------------------------------------
   const listRequest = useRef(0);
+  const searchLimit = useRef(SEARCH_STEP);
+  // The view a search was started from, to go back to.
+  const beforeSearch = useRef<View>(undefined);
   // Loaders never set state before their first await: callers that want a
   // spinner set it themselves (see go and paging).
   const loadList = useCallback(() => {
@@ -254,7 +283,7 @@ export function App() {
     if (current.page !== 'mail' && current.page !== 'search')
       return Promise.resolve();
     const request = ++listRequest.current;
-    const fetched =
+    const fetched: Promise<Omit<ListState, 'loading'>> =
       current.page === 'mail'
         ? ipc.listThreads({
             accountId: current.accountId,
@@ -262,11 +291,14 @@ export function App() {
             offset: live.current.offset,
             limit: PAGE_SIZE,
           })
-        : ipc.search(current.accountId, current.query).then((found) => ({
-            threads: found,
-            total: found.length,
-            moreRemote: false,
-          }));
+        : ipc
+            .search(current.accountId, current.query, searchLimit.current)
+            .then((found) => ({
+              threads: found.threads,
+              total: found.threads.length,
+              moreRemote: found.more,
+              local: found.local,
+            }));
     return fetched.then(
       (page) => {
         if (request !== listRequest.current) return;
@@ -275,6 +307,7 @@ export function App() {
           total: page.total,
           moreRemote: page.moreRemote,
           loading: false,
+          local: page.local,
         });
       },
       (reason: unknown) => {
@@ -285,12 +318,7 @@ export function App() {
     );
   }, [fail]);
 
-  const viewKey =
-    view.page === 'mail'
-      ? `mail:${view.accountId}:${view.labelId}`
-      : view.page === 'search'
-        ? `search:${view.accountId}:${view.query}`
-        : view.page;
+  const viewKey = keyOf(view);
   useEffect(() => {
     if (view.page === 'mail' || view.page === 'search') void loadList();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- viewKey stands for view
@@ -339,7 +367,7 @@ export function App() {
           !c.inline ||
           c.draftId !== undefined ||
           dirty.current.has(c.key) ||
-          (c.threadId === next?.threadId && c.accountId === next?.accountId),
+          inConversation(c, next),
       );
       return kept.length === current.length ? current : kept;
     });
@@ -378,24 +406,54 @@ export function App() {
   }, [queueTab, loadQueue]);
 
   // ---- Navigation ----------------------------------------------------------
-  const go = useCallback(
+  const leave = useCallback(
     (next: View) => {
+      unsavedEdit.current = false;
+      setLeaving(undefined);
+      const from = live.current.view;
+      if (next.page === 'search') {
+        searchLimit.current = SEARCH_STEP;
+        if (from.page !== 'search') beforeSearch.current = from;
+      }
+      // Open messages would cover the buttons of these pages.
+      if (
+        next.page !== from.page &&
+        (next.page === 'queue' || next.page === 'settings')
+      )
+        setComposers((current) =>
+          current.map((c) => (c.inline ? c : { ...c, minimized: true })),
+        );
       setView(next);
       setOffset(0);
       setSelected(new Set());
       setCursor(0);
       closeThread();
-      if (next.page === 'mail' || next.page === 'search')
-        setList((l) => ({ ...l, loading: true }));
-      if (next.page === 'queue') setQueueLoading(true);
+      // Another list is loaded by the effects above; the same one isn't.
+      const same = keyOf(next) === keyOf(from);
+      if (next.page === 'mail' || next.page === 'search') {
+        if (!same || live.current.offset > 0)
+          setList((l) => ({ ...l, loading: true }));
+        else void loadList();
+      }
+      if (next.page === 'queue') {
+        if (!same) setQueueLoading(true);
+        else void loadQueue();
+      }
       if (next.page === 'mail' && next.labelId === 'INBOX')
         setScope(next.accountId);
     },
-    [closeThread],
+    [closeThread, loadList, loadQueue],
+  );
+  const go = useCallback(
+    (next: View) => {
+      if (unsavedEdit.current) setLeaving(next);
+      else leave(next);
+    },
+    [leave],
   );
 
   const openSummary = useCallback(
-    (summary: ThreadSummary | OpenThread, index?: number) => {
+    (summary: OpenThread & { unread?: boolean }, index?: number) => {
       const target = {
         accountId: summary.accountId,
         threadId: summary.threadId,
@@ -407,11 +465,7 @@ export function App() {
       setThread(undefined);
       void loadThread(target);
       const prefs = live.current.snapshot?.preferences;
-      if (
-        'unread' in summary &&
-        summary.unread &&
-        prefs?.markReadOnOpen !== false
-      ) {
+      if (summary.unread && prefs?.markReadOnOpen !== false) {
         void ipc.modifyThreads([target], [], ['UNREAD']).then(
           () => loadList(),
           () => undefined,
@@ -425,14 +479,12 @@ export function App() {
     (target: OpenTarget) => {
       if (target.kind === 'message') {
         go({ page: 'mail', accountId: '', labelId: 'INBOX' });
-        openSummary({ accountId: target.accountId, threadId: target.threadId });
-        void ipc
-          .modifyThreads(
-            [{ accountId: target.accountId, threadId: target.threadId }],
-            [],
-            ['UNREAD'],
-          )
-          .catch(() => undefined);
+        // New mail is what notifications are about.
+        openSummary({
+          accountId: target.accountId,
+          threadId: target.threadId,
+          unread: true,
+        });
       } else if (target.kind === 'inbox') {
         go({
           page: 'mail',
@@ -441,6 +493,8 @@ export function App() {
         });
       } else if (target.kind === 'queue') {
         go({ page: 'queue', tab: 'pending', id: target.id });
+      } else if (target.kind === 'compose') {
+        live.current.launch();
       } else {
         go({ page: 'mail', accountId: '', labelId: 'DRAFT' });
       }
@@ -483,10 +537,15 @@ export function App() {
   }, [refreshSnapshot, loadList, loadThread, loadQueue, show, openTarget, go]);
 
   // ---- Undo ------------------------------------------------------------------
-  const lastUndo = useRef<{ token: number; after?: () => void }>(undefined);
+  // What can still be undone, oldest first, with the notice offering it.
+  const undos = useRef<
+    { token: number; until: number; toast: number; after?: () => void }[]
+  >([]);
   const undo = useCallback(
     (token: number, after?: () => void) => {
-      if (lastUndo.current?.token === token) lastUndo.current = undefined;
+      const entry = undos.current.find((u) => u.token === token);
+      if (entry) hide(entry.toast);
+      undos.current = undos.current.filter((u) => u.token !== token);
       ipc
         .undo(token)
         .then(() => {
@@ -497,20 +556,36 @@ export function App() {
         })
         .catch((reason: unknown) => fail(reason, 'Too late to undo.'));
     },
-    [show, fail, loadList, loadQueue],
+    [show, hide, fail, loadList, loadQueue],
   );
+  /** seconds: how long a message waits before it is sent. */
   const offerUndo = useCallback(
-    (message: string, token: number, after?: () => void) => {
-      if (token > 0) lastUndo.current = { token, after };
-      show(
-        message,
-        token > 0
-          ? { action: { label: 'Undo', run: () => undo(token, after) } }
-          : {},
-      );
+    (
+      message: string,
+      token: number,
+      { after, seconds }: { after?: () => void; seconds?: number } = {},
+    ) => {
+      if (token <= 0 || seconds === 0) {
+        show(message);
+        return;
+      }
+      const toast = show(message, {
+        action: { label: 'Undo', run: () => undo(token, after) },
+        ...(seconds ? { duration: seconds * 1000, pinned: true } : {}),
+      });
+      const now = Date.now();
+      undos.current = [
+        ...undos.current.filter((u) => u.until > now),
+        { token, until: now + (seconds ?? 60) * 1000, toast, after },
+      ];
     },
     [show, undo],
   );
+  const undoLast = useCallback((): boolean => {
+    const last = undos.current.filter((u) => u.until > Date.now()).at(-1);
+    if (last) undo(last.token, last.after);
+    return last !== undefined;
+  }, [undo]);
 
   // ---- Thread actions ---------------------------------------------------------
   const runAction = useCallback(
@@ -536,7 +611,7 @@ export function App() {
             token =
               labelId === 'TRASH'
                 ? await ipc.untrashThreads(refs)
-                : await ipc.modifyThreads(refs, ['INBOX'], ['SPAM']);
+                : await ipc.modifyThreads(refs, ['INBOX'], []);
             break;
           case 'trash':
             token = await ipc.trashThreads(refs);
@@ -603,8 +678,14 @@ export function App() {
 
   const deleteForever = useCallback(
     async (targets: readonly ThreadRef[]) => {
+      const v = live.current.view;
       try {
-        await ipc.deleteForever(targets.map(refOf));
+        await ipc.deleteForever(
+          targets.map(refOf),
+          v.page === 'mail' && (v.labelId === 'TRASH' || v.labelId === 'SPAM')
+            ? v.labelId
+            : '',
+        );
         show(
           targets.length === 1
             ? 'Conversation deleted forever'
@@ -646,7 +727,15 @@ export function App() {
 
   // ---- Compose -----------------------------------------------------------------
   const saveTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  // Composers with changes that aren't in Gmail's Drafts yet.
   const dirty = useRef(new Set<number>());
+  // The draft each composer is saved as. Every save waits for the one before
+  // it, so this is never guessed.
+  const saved = useRef(
+    new Map<number, { accountId: string; draftId: string }>(),
+  );
+  const saving = useRef(new Map<number, Promise<unknown>>());
+  const edits = useRef(new Map<number, number>());
   const defaultAccount = useCallback((): Account | undefined => {
     const s = live.current.snapshot;
     if (!s) return undefined;
@@ -660,14 +749,21 @@ export function App() {
   }, []);
 
   const openComposer = useCallback(
-    (draft: ComposeDraft) => {
+    (draft: ComposeDraft, always = false) => {
+      if (draft.draftId)
+        saved.current.set(draft.key, {
+          accountId: draft.accountId,
+          draftId: draft.draftId,
+        });
       setComposers((current) => {
-        if (draft.draftId) {
-          const existing = current.find((c) => c.draftId === draft.draftId);
-          if (existing) return current;
-        }
+        const existing =
+          draft.draftId && current.find((c) => c.draftId === draft.draftId);
+        if (existing)
+          return current.map((c) =>
+            c === existing ? { ...c, minimized: false } : c,
+          );
         const next = [...current, draft];
-        if (next.length > MAX_COMPOSERS) {
+        if (next.length > MAX_COMPOSERS && !always) {
           show('Close a message before opening another.');
           return current;
         }
@@ -678,7 +774,7 @@ export function App() {
   );
 
   const compose = useCallback(
-    (to: string[] = []) => {
+    (link?: MailtoLink) => {
       const account = defaultAccount();
       if (!account) {
         show('Add a Google account first.');
@@ -688,7 +784,7 @@ export function App() {
         newDraft(
           account.id,
           live.current.snapshot?.preferences.signatures[account.id],
-          to,
+          link,
         ),
       );
     },
@@ -697,7 +793,20 @@ export function App() {
 
   useEffect(() => {
     live.current.compose = () => compose();
+    // A mailto link the app was opened with; the backend hands it out once.
+    live.current.launch = () =>
+      void ipc.launchLink().then(
+        (link) => {
+          const parsed = parseMailto(link);
+          if (parsed) compose(parsed);
+        },
+        () => undefined,
+      );
   });
+  const ready = accounts.length > 0;
+  useEffect(() => {
+    if (ready) live.current.launch();
+  }, [ready]);
 
   const reply = useCallback(
     (message: Message, mode: ReplyMode) => {
@@ -707,11 +816,8 @@ export function App() {
       if (!account) return;
       // One reply at a time is written inside a conversation; another reply
       // to the same conversation while one is open opens as a window.
-      const inlineTaken = live.current.composers.some(
-        (c) =>
-          c.inline &&
-          c.threadId === message.threadId &&
-          c.accountId === message.accountId,
+      const inlineTaken = live.current.composers.some((c) =>
+        inConversation(c, message),
       );
       openComposer({
         ...replyDraft(
@@ -726,125 +832,206 @@ export function App() {
     [openComposer],
   );
 
-  const forgetComposer = useCallback((key: number) => {
-    const timer = saveTimers.current.get(key);
-    if (timer) clearTimeout(timer);
+  const stopTimer = useCallback((key: number) => {
+    clearTimeout(saveTimers.current.get(key));
     saveTimers.current.delete(key);
-    dirty.current.delete(key);
-    setComposers((current) => current.filter((c) => c.key !== key));
   }, []);
+  const forgetComposer = useCallback(
+    (key: number) => {
+      stopTimer(key);
+      for (const map of [saved, saving, edits]) map.current.delete(key);
+      dirty.current.delete(key);
+      setComposers((current) => current.filter((c) => c.key !== key));
+    },
+    [stopTimer],
+  );
+  const setComposerBusy = useCallback(
+    (key: number, state?: 'sending' | 'closing') =>
+      setBusy((current) => {
+        const next = new Map(current);
+        if (state) next.set(key, state);
+        else next.delete(key);
+        return next;
+      }),
+    [],
+  );
 
-  const saveDraftNow = useCallback(
-    async (draft: ComposeDraft): Promise<string | undefined> => {
-      setSavingDrafts((s) => new Set(s).add(draft.key));
+  const saveDraftNow = useCallback((draft: ComposeDraft): Promise<void> => {
+    const { key, accountId } = draft;
+    const version = edits.current.get(key) ?? 0;
+    const save = async () => {
+      setSavingDrafts((s) => new Set(s).add(key));
       try {
-        const draftId = await ipc.saveDraft(toInput(draft));
-        setComposers((current) =>
-          current.map((c) => (c.key === draft.key ? { ...c, draftId } : c)),
+        const before = saved.current.get(key);
+        const own = before?.accountId === accountId;
+        const draftId = await ipc.saveDraft(
+          toInput(draft, own ? before.draftId : undefined),
         );
-        setSavedDrafts((m) => new Map(m).set(draft.key, Date.now()));
-        return draftId;
-      } catch (reason) {
-        fail(reason, 'Could not save the draft.');
-        return undefined;
+        saved.current.set(key, { accountId, draftId });
+        if ((edits.current.get(key) ?? 0) === version)
+          dirty.current.delete(key);
+        setComposers((current) =>
+          current.map((c) => (c.key === key ? { ...c, draftId } : c)),
+        );
+        setSavedDrafts((m) => new Map(m).set(key, Date.now()));
+        // Moved to another account: the copy in the first one is outdated.
+        if (before && !own)
+          await ipc
+            .discardDraft(before.accountId, before.draftId)
+            .catch(() => undefined);
       } finally {
         setSavingDrafts((s) => {
           const next = new Set(s);
-          next.delete(draft.key);
+          next.delete(key);
           return next;
         });
       }
-    },
-    [fail],
-  );
+    };
+    const done = (saving.current.get(key) ?? Promise.resolve()).then(save);
+    saving.current.set(
+      key,
+      done.catch(() => undefined),
+    );
+    return done;
+  }, []);
 
   const changeComposer = useCallback(
     (draft: ComposeDraft) => {
-      dirty.current.add(draft.key);
+      const { key } = draft;
+      dirty.current.add(key);
+      edits.current.set(key, (edits.current.get(key) ?? 0) + 1);
       setComposers((current) =>
-        current.map((c) => (c.key === draft.key ? draft : c)),
+        current.map((c) =>
+          // Saving and minimising happen on the side; keep their news.
+          c.key === key
+            ? { ...draft, draftId: c.draftId, minimized: c.minimized }
+            : c,
+        ),
       );
-      const timers = saveTimers.current;
-      const existing = timers.get(draft.key);
-      if (existing) clearTimeout(existing);
-      timers.set(
-        draft.key,
+      stopTimer(key);
+      saveTimers.current.set(
+        key,
         setTimeout(() => {
-          timers.delete(draft.key);
-          const latest = live.current.composers.find(
-            (c) => c.key === draft.key,
-          );
-          if (latest) void saveDraftNow(latest);
+          saveTimers.current.delete(key);
+          const latest = live.current.composers.find((c) => c.key === key);
+          if (latest)
+            saveDraftNow(latest).catch((reason: unknown) =>
+              fail(reason, 'Could not save the draft.'),
+            );
         }, 4000),
       );
     },
-    [saveDraftNow],
+    [saveDraftNow, stopTimer, fail],
   );
 
+  // A message leaves the screen only once it is safe: sent, saved or thrown
+  // away by the user.
   const sendComposer = useCallback(
     async (draft: ComposeDraft) => {
-      forgetComposer(draft.key);
+      const { key } = draft;
+      stopTimer(key);
+      setComposerBusy(key, 'sending');
       try {
-        const token = await ipc.send(toInput(draft));
+        await saving.current.get(key);
+        const stored = saved.current.get(key);
+        const own = stored?.accountId === draft.accountId;
+        const draftId = own ? stored.draftId : undefined;
+        const token = await ipc.send(toInput(draft, draftId));
+        if (stored && !own)
+          ipc
+            .discardDraft(stored.accountId, stored.draftId)
+            .catch(() => undefined);
+        forgetComposer(key);
         const seconds = live.current.snapshot?.preferences.undoSendSeconds ?? 0;
-        show(seconds > 0 ? 'Sending…' : 'Message sent', {
-          duration: seconds > 0 ? seconds * 1000 : undefined,
-          action:
-            seconds > 0 && token > 0
-              ? {
-                  label: 'Undo',
-                  run: () =>
-                    undo(token, () => {
-                      openComposer({ ...draft, key: Date.now() });
-                      show('Sending undone');
-                    }),
-                }
-              : undefined,
+        offerUndo(seconds > 0 ? 'Sending…' : 'Message sent', token, {
+          seconds,
+          after: () => {
+            const again = reopened({ ...draft, draftId });
+            // It isn't in Drafts as it is now, so closing must save it.
+            dirty.current.add(again.key);
+            openComposer(again, true);
+            show('Sending undone');
+          },
         });
       } catch (reason) {
-        openComposer(draft);
+        dirty.current.add(key);
         fail(reason, 'Could not send the message.');
+      } finally {
+        setComposerBusy(key);
       }
     },
-    [forgetComposer, show, undo, openComposer, fail],
+    [
+      stopTimer,
+      setComposerBusy,
+      forgetComposer,
+      offerUndo,
+      openComposer,
+      show,
+      fail,
+    ],
   );
 
   const closeComposer = useCallback(
-    (draft: ComposeDraft) => {
-      const changed = dirty.current.has(draft.key);
-      forgetComposer(draft.key);
-      if (changed) {
-        void saveDraftNow(draft).then((id) => id && show('Draft saved'));
+    async (draft: ComposeDraft) => {
+      const { key } = draft;
+      stopTimer(key);
+      const changed = dirty.current.has(key);
+      if (!changed && !saving.current.has(key)) {
+        forgetComposer(key);
+        return;
+      }
+      setComposerBusy(key, 'closing');
+      try {
+        await saving.current.get(key);
+        if (dirty.current.has(key)) await saveDraftNow(draft);
+        forgetComposer(key);
+        if (changed) show('Draft saved');
+      } catch (reason) {
+        fail(
+          `The draft couldn’t be saved, so the message stays open. ${errorMessage(reason, '')}`,
+        );
+      } finally {
+        setComposerBusy(key);
       }
     },
-    [forgetComposer, saveDraftNow, show],
+    [stopTimer, forgetComposer, setComposerBusy, saveDraftNow, show, fail],
   );
 
   const discardComposer = useCallback(
-    (draft: ComposeDraft) => {
-      forgetComposer(draft.key);
-      const latestId =
-        live.current.composers.find((c) => c.key === draft.key)?.draftId ??
-        draft.draftId;
-      if (latestId) {
-        ipc
-          .discardDraft(draft.accountId, latestId)
-          .then(() => {
-            show('Draft discarded');
-            void loadList();
-          })
-          .catch((reason: unknown) =>
-            fail(reason, 'Could not discard the draft.'),
-          );
-      } else show('Draft discarded');
+    async (draft: ComposeDraft) => {
+      const { key } = draft;
+      stopTimer(key);
+      const pending = saving.current.get(key);
+      const ids = saved.current;
+      setComposers((current) => current.filter((c) => c.key !== key));
+      // A save under way may still be creating the draft.
+      await pending;
+      const stored = ids.get(key);
+      forgetComposer(key);
+      try {
+        if (stored) {
+          await ipc.discardDraft(stored.accountId, stored.draftId);
+          void loadList();
+        }
+        show('Draft discarded');
+      } catch (reason) {
+        fail(reason, 'Could not discard the draft.');
+      }
     },
-    [forgetComposer, show, loadList, fail],
+    [stopTimer, forgetComposer, show, loadList, fail],
+  );
+  const minimizeComposer = useCallback(
+    (draft: ComposeDraft, minimized: boolean) =>
+      setComposers((current) =>
+        current.map((c) => (c.key === draft.key ? { ...c, minimized } : c)),
+      ),
+    [],
   );
 
   // Opening a conversation that is only a draft goes straight to the editor.
   const openFromList = useCallback(
     (summary: ThreadSummary) => {
-      const index = live.current.list.threads.indexOf(summary);
+      const index = live.current.pageThreads.indexOf(summary);
       if (summary.draftId && summary.count === 1) {
         setCursor(index);
         void ipc
@@ -871,9 +1058,13 @@ export function App() {
     setQueueItems((items) => {
       const index = items.findIndex((i) => i.id === item.id);
       const rest = items.filter((i) => i.id !== item.id);
-      const nextId = rest.length
-        ? rest[Math.min(Math.max(index, 0), rest.length - 1)].id
-        : undefined;
+      // The next one to decide on, not one that is already being sent.
+      const open = (i: QueueItem) => i.status !== 'sending';
+      const nextId = (
+        rest.slice(Math.max(index, 0)).find(open) ??
+        [...rest].reverse().find(open) ??
+        rest.at(0)
+      )?.id;
       setView({ ...current, id: nextId });
       return rest;
     });
@@ -882,9 +1073,12 @@ export function App() {
   const approve = useCallback(
     async (item: QueueItem) => {
       try {
-        const token = await ipc.approveQueueItem(item.id);
+        const token = await ipc.approveQueueItem(item.id, item.revision);
         queueSelectNext(item);
-        offerUndo(`Sending “${item.subject || '(no subject)'}”`, token);
+        offerUndo(`Sending “${item.subject || '(no subject)'}”`, token, {
+          seconds: live.current.snapshot?.preferences.undoSendSeconds ?? 0,
+          after: () => void refreshSnapshot(),
+        });
         void refreshSnapshot();
       } catch (reason) {
         fail(reason, 'Could not send the draft.');
@@ -916,25 +1110,48 @@ export function App() {
   );
 
   const saveQueueItem = useCallback(
-    async (item: QueueItem, input: QueueInput, then?: 'send' | 'requeue') => {
+    async (
+      item: QueueItem,
+      revision: number,
+      input: QueueInput,
+      then?: 'send' | 'requeue',
+    ): Promise<boolean> => {
+      let changed: QueueItem;
       try {
-        const saved = await ipc.updateQueueItem(item.id, input);
-        if (then === 'send') await approve(saved);
-        else if (then === 'requeue')
-          await queueOp(
-            () => ipc.requeueItem(item.id),
-            saved,
-            'Returned to the approval queue',
-          );
-        else {
-          show('Changes saved');
-          void loadQueue();
-        }
+        changed = await ipc.updateQueueItem(item.id, revision, input);
       } catch (reason) {
+        // The editor stays open with the edits.
         fail(reason, 'Could not save your changes.');
+        return false;
       }
+      setQueueItems((items) =>
+        items.map((i) => (i.id === changed.id ? changed : i)),
+      );
+      if (then === 'send') await approve(changed);
+      else if (then === 'requeue')
+        await queueOp(
+          () => ipc.requeueItem(item.id),
+          changed,
+          'Returned to the approval queue',
+        );
+      else {
+        show('Changes saved');
+        void loadQueue();
+      }
+      return true;
     },
     [approve, queueOp, show, loadQueue, fail],
+  );
+
+  const openQueueAttachment = useCallback(
+    (item: QueueItem, attachment: AttachmentInput) => {
+      ipc
+        .openQueueAttachment(item.id, attachment.path ?? '')
+        .catch((reason: unknown) =>
+          fail(reason, 'Could not open the attachment.'),
+        );
+    },
+    [fail],
   );
 
   const openQueueThread = useCallback(
@@ -1029,8 +1246,7 @@ export function App() {
   const openLink = useCallback(
     (url: string) => {
       if (url.toLowerCase().startsWith('mailto:')) {
-        const address = decodeURIComponent(url.slice(7).split('?')[0]);
-        compose(address ? [address] : []);
+        compose(parseMailto(url));
         return;
       }
       void ipc.openUrl(url).catch((reason: unknown) => fail(reason));
@@ -1043,14 +1259,9 @@ export function App() {
   useEffect(() => {
     if (!shortcutsEnabled) return;
     let pendingG = 0;
+    const inbox: View = { page: 'mail', accountId: scope, labelId: 'INBOX' };
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target instanceof Element ? event.target : null;
-      if (
-        target?.closest(
-          'input, textarea, select, [contenteditable="true"], [role="dialog"], .composer',
-        )
-      )
-        return;
+      if (keyTaken(event) || hasOpenLayer()) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const s = live.current;
       const key = event.key;
@@ -1081,14 +1292,13 @@ export function App() {
         pendingG = Date.now();
         return;
       }
-      if (key === 'z' && lastUndo.current) {
-        const { token, after } = lastUndo.current;
-        undo(token, after);
-        return handled();
+      if (key === 'z') {
+        if (undoLast()) handled();
+        return;
       }
       if (s.view.page !== 'mail' && s.view.page !== 'search') return;
 
-      const threads = s.list.threads;
+      const threads = s.pageThreads;
       const openRef = s.open;
       const openIndex = openRef
         ? threads.findIndex((t) => threadKey(t) === threadKey(openRef))
@@ -1116,10 +1326,10 @@ export function App() {
             0,
             Math.min(threads.length - 1, focusIndex + (key === 'j' ? 1 : -1)),
           );
-          if (s.open && threads[next]) openSummary(threads[next], next);
-          else setCursor(next);
           // The list shows its keyboard cursor only while keys drive it.
           document.documentElement.dataset.nav = 'keys';
+          if (s.open && threads.length) openSummary(threads[next], next);
+          else setCursor(next);
           break;
         }
         case 'o':
@@ -1131,6 +1341,8 @@ export function App() {
         case 'Escape':
           if (s.open) closeThread();
           else if (s.selected.size) setSelected(new Set());
+          else if (s.view.page === 'search' && key === 'Escape')
+            go(beforeSearch.current ?? inbox);
           else return;
           break;
         case 'x':
@@ -1153,7 +1365,8 @@ export function App() {
           break;
         case '#':
           void runAction(
-            s.view.page === 'mail' && s.view.labelId === 'TRASH'
+            s.view.page === 'mail' &&
+              (s.view.labelId === 'TRASH' || s.view.labelId === 'SPAM')
               ? 'delete'
               : 'trash',
             targets,
@@ -1201,7 +1414,7 @@ export function App() {
     go,
     compose,
     syncNow,
-    undo,
+    undoLast,
     openSummary,
     openFromList,
     closeThread,
@@ -1259,26 +1472,29 @@ export function App() {
     view.page === 'mail'
       ? FOLDERS.some((f) => f.id === view.labelId) || view.labelId === 'ALL'
         ? (FOLDERS.find((f) => f.id === view.labelId)?.name ?? 'All Mail')
-        : labelName(view.labelId, labels)
+        : labelName(view.labelId, labels, view.accountId)
       : view.page === 'search'
         ? `Results for “${view.query}”`
         : '';
   const listLabel = view.page === 'mail' ? view.labelId : '';
-  const pageThreads =
-    view.page === 'search'
-      ? list.threads.slice(offset, offset + PAGE_SIZE)
-      : list.threads;
   const splitPane = preferences.readingPane === 'right' && !tooNarrow;
   // A reply to the open conversation is drawn inside it; the rest float.
   const inlineComposer = thread
-    ? composers.find(
-        (c) =>
-          c.inline &&
-          c.threadId === thread.threadId &&
-          c.accountId === thread.accountId,
-      )
+    ? composers.find((c) => inConversation(c, thread))
     : undefined;
   const floatingComposers = composers.filter((c) => c !== inlineComposer);
+  // A draft being written shows in its composer, not among the messages too.
+  const drafts = new Set(composers.map((c) => c.draftId));
+  const shownThread = thread && {
+    ...thread,
+    messages: thread.messages.filter(
+      (m) => !m.draftId || !drafts.has(m.draftId),
+    ),
+  };
+  const notices = (list.local ?? []).map(({ accountId, message }) => {
+    const email = accounts.find((a) => a.id === accountId)?.email ?? '';
+    return `${email}: showing only mail stored on this computer (${message}).`;
+  });
   const renderComposer = (
     draft: ComposeDraft,
     onPopOut?: (draft: ComposeDraft) => void,
@@ -1287,12 +1503,15 @@ export function App() {
       key={draft.key}
       draft={draft}
       accounts={accounts}
+      signatures={preferences.signatures}
+      busy={busy.get(draft.key)}
       saving={savingDrafts.has(draft.key)}
       savedAt={savedDrafts.get(draft.key)}
       onChange={changeComposer}
       onSend={(d) => void sendComposer(d)}
-      onClose={closeComposer}
-      onDiscard={discardComposer}
+      onClose={(d) => void closeComposer(d)}
+      onDiscard={(d) => void discardComposer(d)}
+      onMinimize={minimizeComposer}
       onError={(message) => show(message, { duration: 6000 })}
       onPopOut={onPopOut}
     />
@@ -1305,6 +1524,13 @@ export function App() {
       className="app-shell"
       data-sidebar={sidebarOpen ? 'open' : 'closed'}
       data-page={view.page}
+      data-composing={
+        floatingComposers.length === 0
+          ? undefined
+          : floatingComposers.every((c) => c.minimized)
+            ? 'minimized'
+            : 'open'
+      }
     >
       <TopBar
         accounts={accounts}
@@ -1312,10 +1538,15 @@ export function App() {
         syncState={snapshot.syncState}
         searchQuery={view.page === 'search' ? view.query : ''}
         focusSearch={focusSearch}
-        onSearch={(query) =>
-          query
-            ? go({ page: 'search', accountId: scope, query })
-            : go({ page: 'mail', accountId: scope, labelId: 'INBOX' })
+        onSearch={(query) => go({ page: 'search', accountId: scope, query })}
+        onCloseSearch={() =>
+          go(
+            beforeSearch.current ?? {
+              page: 'mail',
+              accountId: scope,
+              labelId: 'INBOX',
+            },
+          )
         }
         onMenu={() => setSidebarOpen((o) => !o)}
         onSync={syncNow}
@@ -1370,7 +1601,14 @@ export function App() {
                       ? 'Your inbox is empty. Nice.'
                       : `Nothing in ${listTitle}.`
                 }
+                notices={notices}
+                olderText={
+                  view.page === 'search'
+                    ? 'Load more results'
+                    : 'Load older mail from Gmail'
+                }
                 onOpen={openFromList}
+                onCursor={setCursor}
                 onSelect={setSelected}
                 onAction={(action, targets) => void runAction(action, targets)}
                 onLabel={(targets, label, add) =>
@@ -1383,8 +1621,12 @@ export function App() {
                   setCursor(0);
                 }}
                 onLoadOlder={() => {
-                  if (view.page !== 'mail') return;
                   setLoadingOlder(true);
+                  if (view.page !== 'mail') {
+                    searchLimit.current += SEARCH_STEP;
+                    void loadList().finally(() => setLoadingOlder(false));
+                    return;
+                  }
                   ipc
                     .loadOlder(view.accountId, view.labelId)
                     .then(() => {
@@ -1403,7 +1645,7 @@ export function App() {
             )}
             {open && (
               <ThreadView
-                thread={thread}
+                thread={shownThread}
                 loading={threadLoading}
                 error={threadError}
                 accounts={accounts}
@@ -1461,6 +1703,8 @@ export function App() {
                   )
                 }
                 onLink={openLink}
+                onRetry={() => void loadThread(open)}
+                onLabel={(label, add) => void labelThreads([open], label, add)}
                 onRemoveLabel={(labelId) => {
                   const label = labels.find(
                     (l) =>
@@ -1484,8 +1728,17 @@ export function App() {
               counts={snapshot.queue}
               dark={dark}
               shortcuts={shortcutsEnabled}
+              narrow={tooNarrow}
               onTab={(tab) => go({ page: 'queue', tab })}
-              onSelect={(id) => setView({ ...view, id })}
+              onSelect={(id) => {
+                if (unsavedEdit.current) setLeaving({ ...view, id });
+                else setView({ ...view, id });
+              }}
+              onUnsaved={(unsaved) => {
+                unsavedEdit.current = unsaved;
+              }}
+              onOpenAttachment={openQueueAttachment}
+              onError={(message) => show(message, { duration: 6000 })}
               onApprove={(item) => void approve(item)}
               onReject={(item, feedback) =>
                 void queueOp(
@@ -1499,9 +1752,7 @@ export function App() {
                   },
                 )
               }
-              onSave={(item, input, then) =>
-                void saveQueueItem(item, input, then)
-              }
+              onSave={saveQueueItem}
               onRequeue={(item) =>
                 void queueOp(
                   () => ipc.requeueItem(item.id),
@@ -1612,7 +1863,18 @@ export function App() {
           }}
         />
       )}
-      <Snackbar toast={toast} onHide={hide} />
+      {leaving && (
+        <ConfirmDialog
+          title="Discard your changes?"
+          message="Your edits to this draft haven’t been saved."
+          confirm="Discard changes"
+          cancel="Keep editing"
+          danger
+          onCancel={() => setLeaving(undefined)}
+          onConfirm={() => leave(leaving)}
+        />
+      )}
+      <Snackbars toasts={toasts} onHide={hide} />
     </div>
   );
 }

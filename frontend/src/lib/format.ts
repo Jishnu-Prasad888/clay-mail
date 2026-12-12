@@ -84,15 +84,70 @@ export function displayName(address: Address): string {
   return name.length > 0 ? name : address.email.split('@')[0];
 }
 
+/** "Name <a@b>", with the name quoted when it holds special characters. */
 export function formatAddress(address: Address): string {
-  return address.name ? `${address.name} <${address.email}>` : address.email;
+  const name = address.name?.trim();
+  if (!name) return address.email;
+  const safe = /[()<>[\]:;@\\,."]/.test(name)
+    ? `"${name.replace(/["\\]/g, '\\$&')}"`
+    : name;
+  return `${safe} <${address.email}>`;
 }
 
 /** Splits "Name <a@b>" into its parts. */
 export function parseAddress(value: string): Address {
-  const match = /^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/.exec(value);
-  if (match) return { name: match[1].trim() || undefined, email: match[2] };
-  return { email: value.trim() };
+  const match = /^\s*(?:"((?:[^"\\]|\\.)*)"|([^"<]*?))\s*<([^<>]+)>\s*$/.exec(
+    value,
+  );
+  if (!match) return { email: value.trim() };
+  // One of the two groups never takes part.
+  const quoted = match[1] as string | undefined;
+  const name = quoted?.replace(/\\(.)/g, '$1') ?? match[2];
+  return { name: name.trim() || undefined, email: match[3].trim() };
+}
+
+/**
+ * Cuts a list of addresses at commas, semicolons and line breaks, except
+ * inside quotes and angle brackets: "Doe, Jane" <jane@example.com> is one.
+ * The last part is what follows the last separator.
+ */
+function cutAddresses(text: string): string[] {
+  const parts = [''];
+  let quoted = false;
+  let angle = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quoted && char === '\\' && i + 1 < text.length) {
+      parts[parts.length - 1] += char + text[++i];
+      continue;
+    }
+    if (/[\r\n]/.test(char)) {
+      // Ends whatever was left open.
+      quoted = angle = false;
+      parts.push('');
+      continue;
+    }
+    if (char === '"') quoted = !quoted;
+    else if (!quoted && char === '<') angle = true;
+    else if (!quoted && char === '>') angle = false;
+    else if (!quoted && !angle && /[,;]/.test(char)) {
+      parts.push('');
+      continue;
+    }
+    parts[parts.length - 1] += char;
+  }
+  return parts;
+}
+
+export function splitAddresses(text: string): string[] {
+  return cutAddresses(text)
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+/** Whether text holds a separator between addresses, as splitAddresses cuts. */
+export function hasSeparator(text: string): boolean {
+  return cutAddresses(text).length > 1;
 }
 
 const EMAIL = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;

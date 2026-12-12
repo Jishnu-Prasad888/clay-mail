@@ -10,11 +10,13 @@ import (
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
+	"net/mail"
 	"net/textproto"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Jishnu-Prasad888/my-mail/internal/model"
 )
@@ -45,20 +47,32 @@ func Build(out Outgoing) ([]byte, error) {
 		out.HTML = TextToHTML(out.Text)
 	}
 	var buf bytes.Buffer
-	h := func(k, v string) {
-		if v != "" {
+	// Each entry of vs goes on its own line of the header. No value can hold
+	// a line break of its own, which would let it add headers.
+	h := func(k string, vs ...string) {
+		for i, v := range vs {
+			vs[i] = strings.Join(strings.FieldsFunc(v, unicode.IsControl), " ")
+		}
+		if v := strings.Join(vs, "\r\n "); v != "" {
 			fmt.Fprintf(&buf, "%s: %s\r\n", k, v)
 		}
 	}
-	h("From", out.From.String())
-	h("To", strings.Join(out.To, ", "))
-	h("Cc", strings.Join(out.Cc, ", "))
-	h("Bcc", strings.Join(out.Bcc, ", "))
+	h("From", headerAddress(out.From))
+	for _, f := range []struct {
+		name string
+		list []string
+	}{{"To", out.To}, {"Cc", out.Cc}, {"Bcc", out.Bcc}} {
+		list, err := headerAddresses(f.list)
+		if err != nil {
+			return nil, err
+		}
+		h(f.name, list...)
+	}
 	h("Subject", encodeHeader(out.Subject))
 	h("Date", time.Now().Format(time.RFC1123Z))
 	h("Message-ID", messageID(out.From.Email))
 	h("In-Reply-To", out.InReplyTo)
-	h("References", out.References)
+	h("References", strings.Fields(out.References)...)
 	h("MIME-Version", "1.0")
 
 	alt := func(w *multipart.Writer) error {
@@ -109,7 +123,7 @@ func Build(out Outgoing) ([]byte, error) {
 		}
 		name := mime.QEncoding.Encode("utf-8", f.Name)
 		p, err := mixed.CreatePart(textproto.MIMEHeader{
-			"Content-Type":              {mime.FormatMediaType(ct, map[string]string{"name": name})},
+			"Content-Type":              {contentType(ct, name)},
 			"Content-Disposition":       {mime.FormatMediaType("attachment", map[string]string{"filename": f.Name})},
 			"Content-Transfer-Encoding": {"base64"},
 		})
@@ -142,6 +156,41 @@ func textPart(w *multipart.Writer, ct, body string) error {
 		return err
 	}
 	return qp.Close()
+}
+
+// contentType adds the file name to a type, whatever form the type came in.
+func contentType(ct, name string) string {
+	base, _, err := mime.ParseMediaType(ct)
+	if err == nil {
+		if v := mime.FormatMediaType(base, map[string]string{"name": name}); v != "" {
+			return v
+		}
+	}
+	return mime.FormatMediaType("application/octet-stream", map[string]string{"name": name})
+}
+
+// headerAddress writes an address for a header, encoding names that aren't
+// plain ASCII.
+func headerAddress(a model.Address) string {
+	if a.Name == "" {
+		return a.Email
+	}
+	return (&mail.Address{Name: a.Name, Address: a.Email}).String()
+}
+
+func headerAddresses(list []string) ([]string, error) {
+	out := make([]string, len(list))
+	for i, v := range list {
+		a, err := model.ParseAddress(v)
+		if err != nil {
+			return nil, model.Invalid("%q isn't a valid email address", v)
+		}
+		out[i] = headerAddress(a)
+		if i < len(list)-1 {
+			out[i] += ","
+		}
+	}
+	return out, nil
 }
 
 func encodeHeader(v string) string {

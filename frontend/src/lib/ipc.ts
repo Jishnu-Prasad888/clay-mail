@@ -9,10 +9,10 @@ import type {
   OAuthConfiguration,
   Preferences,
   QueueItem,
+  SearchPage,
   SyncState,
   Thread,
   ThreadPage,
-  ThreadSummary,
 } from '../domain';
 import { createDemoClient } from './demo';
 
@@ -42,8 +42,8 @@ export function createWailsClient(): IpcClient {
     listThreads: (query) => as<ThreadPage>(Service.ListThreads(query)),
     loadOlder: (accountId, labelId) =>
       as<boolean>(Service.LoadOlder(accountId, labelId)),
-    search: (accountId, query) =>
-      list<ThreadSummary>(Service.Search(accountId, query)),
+    search: (accountId, query, limit) =>
+      as<SearchPage>(Service.Search(accountId, query, limit)),
     getThread: (accountId, threadId) =>
       as<Thread>(Service.GetThread(accountId, threadId)),
     contacts: (query) => list<Address>(Service.Contacts(query)),
@@ -55,7 +55,8 @@ export function createWailsClient(): IpcClient {
     trashThreads: (threads) => as<number>(Service.TrashThreads([...threads])),
     untrashThreads: (threads) =>
       as<number>(Service.UntrashThreads([...threads])),
-    deleteForever: (threads) => done(Service.DeleteForever([...threads])),
+    deleteForever: (threads, labelId) =>
+      done(Service.DeleteForever([...threads], labelId)),
     undo: (token) => done(Service.Undo(token)),
     send: (input) => as<number>(Service.Send(input)),
     saveDraft: (input) => as<string>(Service.SaveDraft(input)),
@@ -67,11 +68,14 @@ export function createWailsClient(): IpcClient {
       ),
     openPath: (path) => done(Service.OpenPath(path)),
     listQueue: (statuses) => list<QueueItem>(Service.ListQueue([...statuses])),
-    approveQueueItem: (id) => as<number>(Service.ApproveQueueItem(id)),
+    approveQueueItem: (id, revision) =>
+      as<number>(Service.ApproveQueueItem(id, revision)),
+    openQueueAttachment: (id, path) =>
+      done(Service.OpenQueueAttachment(id, path)),
     rejectQueueItem: (id, feedback) =>
       as<QueueItem>(Service.RejectQueueItem(id, feedback)),
-    updateQueueItem: (id, input) =>
-      as<QueueItem>(Service.UpdateQueueItem(id, input)),
+    updateQueueItem: (id, revision, input) =>
+      as<QueueItem>(Service.UpdateQueueItem(id, revision, input)),
     requeueItem: (id) => as<QueueItem>(Service.RequeueItem(id)),
     discardQueueItem: (id) => as<QueueItem>(Service.DiscardQueueItem(id)),
     restoreQueueItem: (id) => as<QueueItem>(Service.RestoreQueueItem(id)),
@@ -98,7 +102,10 @@ export function createWailsClient(): IpcClient {
       as<OAuthConfiguration>(Service.ImportOAuthClientFile(contents)),
     cliInfo: () => as<CLIInfo>(Service.CLIInfo()),
     installCli: () => as<CLIInfo>(Service.InstallCLI()),
+    cacheSize: () => as<number>(Service.CacheSize()),
+    clearCache: () => done(Service.ClearCache()),
     openUrl: (url) => done(Service.OpenURL(url)),
+    launchLink: () => as<string>(Service.LaunchLink()),
     appVersion: () => as<string>(Service.AppVersion()),
     on: (name, handler) =>
       Events.On(name, (event: { data: unknown }) => {

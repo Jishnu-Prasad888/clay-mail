@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
+	"github.com/Jishnu-Prasad888/my-mail/internal/gmail"
 	"github.com/Jishnu-Prasad888/my-mail/internal/model"
 )
 
@@ -42,7 +42,11 @@ func (s *Store) UpsertMessage(m model.Message, internalDate int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := upsertMessage(tx, m, internalDate); err != nil {
+	waiting, err := waitingChanges(tx, m.AccountID)
+	if err != nil {
+		return err
+	}
+	if err := upsertMessage(tx, m, internalDate, waiting); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -55,21 +59,90 @@ func (s *Store) UpsertMessages(list []model.Message, dates []int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	waiting := map[string][]Mutation{}
 	for i, m := range list {
-		if err := upsertMessage(tx, m, dates[i]); err != nil {
+		w, ok := waiting[m.AccountID]
+		if !ok {
+			if w, err = waitingChanges(tx, m.AccountID); err != nil {
+				return err
+			}
+			waiting[m.AccountID] = w
+		}
+		if err := upsertMessage(tx, m, dates[i], w); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func upsertMessage(tx *sql.Tx, m model.Message, internalDate int64) error {
+// waitingChanges lists label changes made here that Gmail doesn't have yet.
+func waitingChanges(tx *sql.Tx, accountID string) ([]Mutation, error) {
+	rows, err := tx.Query("SELECT op, payload FROM mutations WHERE account_id=? AND op IN ('modify','trash','untrash','delete') ORDER BY id", accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Mutation
+	for rows.Next() {
+		m := Mutation{AccountID: accountID}
+		var payload string
+		if err := rows.Scan(&m.Op, &payload); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(payload), &m.Payload)
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// withWaiting applies changes still to be uploaded on top of the server's
+// labels, so a sync doesn't undo them. It reports false for a message that is
+// about to be deleted.
+func withWaiting(labels []string, id string, waiting []Mutation) ([]string, bool) {
+	for _, m := range waiting {
+		if !slices.Contains(m.touches(), id) {
+			continue
+		}
+		switch m.Op {
+		case "delete":
+			return labels, false
+		case "trash":
+			labels = changeLabels(labels, []string{"TRASH"}, []string{"INBOX"})
+		case "untrash":
+			labels = changeLabels(labels, nil, []string{"TRASH"})
+		default:
+			labels = changeLabels(labels, model.Strs(m.Payload, "add"), model.Strs(m.Payload, "remove"))
+		}
+	}
+	return labels, true
+}
+
+func changeLabels(labels, add, remove []string) []string {
+	out := slices.DeleteFunc(slices.Clone(labels), func(l string) bool { return slices.Contains(remove, l) })
+	for _, l := range add {
+		if !slices.Contains(out, l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func upsertMessage(tx *sql.Tx, m model.Message, internalDate int64, waiting []Mutation) error {
+	labels, keep := withWaiting(m.LabelIDs, m.ID, waiting)
+	if !keep {
+		return nil
+	}
+	m.LabelIDs = labels
+	var known int
+	if err := tx.QueryRow("SELECT COUNT(*) FROM messages WHERE account_id=? AND id=?", m.AccountID, m.ID).Scan(&known); err != nil {
+		return err
+	}
 	summary := m
 	summary.BodyHTML, summary.BodyText, summary.Attachments, summary.LabelIDs = "", "", nil, nil
 	_, err := tx.Exec(`INSERT INTO messages(account_id,id,thread_id,internal_date,has_attachments,summary_json,search_text)
 		VALUES(?,?,?,?,?,?,?)
 		ON CONFLICT(account_id,id) DO UPDATE SET thread_id=excluded.thread_id, internal_date=excluded.internal_date,
-		summary_json=excluded.summary_json, search_text=excluded.search_text || CASE WHEN messages.body_loaded=1 THEN ' ' || substr(messages.body_text,1,20000) ELSE '' END,
+		summary_json=excluded.summary_json, search_text=excluded.search_text || ' ' || messages.body_search,
 		has_attachments=CASE WHEN messages.body_loaded=1 THEN messages.has_attachments ELSE excluded.has_attachments END`,
 		m.AccountID, m.ID, m.ThreadID, internalDate, boolInt(m.HasAttachments), mustJSON(summary), searchText(m))
 	if err != nil {
@@ -77,6 +150,9 @@ func upsertMessage(tx *sql.Tx, m model.Message, internalDate int64) error {
 	}
 	if err := setLabels(tx, m.AccountID, m.ID, m.LabelIDs); err != nil {
 		return err
+	}
+	if known > 0 {
+		return nil // counted when it first arrived
 	}
 	return addContacts(tx, m, internalDate)
 }
@@ -96,14 +172,19 @@ func setLabels(tx execer, accountID, id string, labels []string) error {
 }
 
 func addContacts(tx *sql.Tx, m model.Message, date int64) error {
+	for _, l := range []string{"SPAM", "TRASH", "DRAFT"} {
+		if slices.Contains(m.LabelIDs, l) {
+			return nil
+		}
+	}
 	add := func(a model.Address, score int) error {
 		if a.Email == "" || strings.Contains(a.Email, "noreply") || strings.Contains(a.Email, "no-reply") {
 			return nil
 		}
-		_, err := tx.Exec(`INSERT INTO contacts(email,name,score,last_seen) VALUES(?,?,?,?)
-			ON CONFLICT(email) DO UPDATE SET name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE contacts.name END,
+		_, err := tx.Exec(`INSERT INTO contacts(account_id,email,name,score,last_seen) VALUES(?,?,?,?,?)
+			ON CONFLICT(account_id,email) DO UPDATE SET name=CASE WHEN excluded.name<>'' THEN excluded.name ELSE contacts.name END,
 			score=contacts.score+excluded.score, last_seen=MAX(contacts.last_seen, excluded.last_seen)`,
-			strings.ToLower(a.Email), a.Name, score, date)
+			m.AccountID, strings.ToLower(a.Email), a.Name, score, date)
 		return err
 	}
 	if slices.Contains(m.LabelIDs, "SENT") {
@@ -119,115 +200,184 @@ func addContacts(tx *sql.Tx, m model.Message, date int64) error {
 	return add(m.From, 1)
 }
 
-// LabelChange is how one message's labels changed, for unread counters.
+// LabelChange is how one message's labels changed.
 type LabelChange struct {
-	Before, After []string
+	ID             string
+	Added, Removed []string
 }
 
-// MessageLabels returns a message's current labels.
-func (s *Store) MessageLabels(accountID, id string) ([]string, error) {
-	rows, err := s.db.Query("SELECT label_id FROM message_labels WHERE account_id=? AND message_id=?", accountID, id)
-	if err != nil {
-		return nil, err
+func messageLabels(tx *sql.Tx, accountID, id string) ([]string, bool, error) {
+	var joined sql.NullString
+	err := tx.QueryRow(`SELECT (SELECT group_concat(label_id) FROM message_labels l WHERE l.account_id=m.account_id AND l.message_id=m.id)
+		FROM messages m WHERE m.account_id=? AND m.id=?`, accountID, id).Scan(&joined)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
 	}
-	defer rows.Close()
-	out := []string{}
-	for rows.Next() {
-		var l string
-		if err := rows.Scan(&l); err != nil {
-			return nil, err
-		}
-		out = append(out, l)
+	if err != nil || joined.String == "" {
+		return []string{}, err == nil, err
 	}
-	return out, rows.Err()
+	return strings.Split(joined.String, ","), true, nil
 }
 
-// SetMessageLabels replaces a message's labels and keeps unread counters
-// roughly right until the next sync.
+// SetMessageLabels replaces a message's labels with the server's, keeping
+// changes that still have to be uploaded.
 func (s *Store) SetMessageLabels(accountID, id string, labels []string) error {
-	before, err := s.MessageLabels(accountID, id)
-	if err != nil {
-		return err
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := setLabels(tx, accountID, id, labels); err != nil {
-		return err
-	}
-	if err := adjustCounts(tx, accountID, before, labels); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := s.relabel(accountID, []string{id}, func(tx *sql.Tx, _ []string) ([]string, error) {
+		waiting, err := waitingChanges(tx, accountID)
+		next, _ := withWaiting(labels, id, waiting)
+		return next, err
+	})
+	return err
 }
 
-// ModifyLabels adds and removes labels on messages, returning which messages
-// actually changed.
-func (s *Store) ModifyLabels(accountID string, ids, add, remove []string) ([]string, error) {
+// ApplyServerChange applies a label change made elsewhere, keeping changes
+// that still have to be uploaded.
+func (s *Store) ApplyServerChange(accountID, id string, add, remove []string) error {
+	_, err := s.relabel(accountID, []string{id}, func(tx *sql.Tx, before []string) ([]string, error) {
+		waiting, err := waitingChanges(tx, accountID)
+		next, _ := withWaiting(changeLabels(before, add, remove), id, waiting)
+		return next, err
+	})
+	return err
+}
+
+// ModifyLabels adds and removes labels on messages, returning what changed on
+// each message that did.
+func (s *Store) ModifyLabels(accountID string, ids, add, remove []string) ([]LabelChange, error) {
+	return s.relabel(accountID, ids, func(_ *sql.Tx, before []string) ([]string, error) {
+		return changeLabels(before, add, remove), nil
+	})
+}
+
+func (s *Store) relabel(accountID string, ids []string, next func(tx *sql.Tx, before []string) ([]string, error)) ([]LabelChange, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	var changed []string
+	before, err := unreadThreads(tx, accountID, ids)
+	if err != nil {
+		return nil, err
+	}
+	var changed []LabelChange
 	for _, id := range ids {
-		rows, err := tx.Query("SELECT label_id FROM message_labels WHERE account_id=? AND message_id=?", accountID, id)
+		old, ok, err := messageLabels(tx, accountID, id)
 		if err != nil {
 			return nil, err
 		}
-		var before []string
-		for rows.Next() {
-			var l string
-			_ = rows.Scan(&l)
-			before = append(before, l)
-		}
-		rows.Close()
-		after := slices.DeleteFunc(slices.Clone(before), func(l string) bool { return slices.Contains(remove, l) })
-		for _, l := range add {
-			if !slices.Contains(after, l) {
-				after = append(after, l)
-			}
-		}
-		sort.Strings(before)
-		sort.Strings(after)
-		if slices.Equal(before, after) {
+		if !ok {
 			continue
 		}
-		if err := setLabels(tx, accountID, id, after); err != nil {
+		labels, err := next(tx, old)
+		if err != nil {
 			return nil, err
 		}
-		if err := adjustCounts(tx, accountID, before, after); err != nil {
+		c := LabelChange{ID: id, Added: without(labels, old), Removed: without(old, labels)}
+		if len(c.Added)+len(c.Removed) == 0 {
+			continue
+		}
+		if err := setLabels(tx, accountID, id, labels); err != nil {
 			return nil, err
 		}
-		changed = append(changed, id)
+		changed = append(changed, c)
+	}
+	after, err := unreadThreads(tx, accountID, ids)
+	if err != nil {
+		return nil, err
+	}
+	for key := range before {
+		if !after[key] {
+			if err := adjustUnread(tx, accountID, key.label, -1); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for key := range after {
+		if !before[key] {
+			if err := adjustUnread(tx, accountID, key.label, 1); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return changed, tx.Commit()
 }
 
-func adjustCounts(tx execer, accountID string, before, after []string) error {
-	wasUnread, isUnread := slices.Contains(before, "UNREAD"), slices.Contains(after, "UNREAD")
-	delta := map[string]int{}
-	for _, l := range before {
-		if wasUnread {
-			delta[l]--
+func without(list, drop []string) []string {
+	out := []string{}
+	for _, v := range list {
+		if !slices.Contains(drop, v) {
+			out = append(out, v)
 		}
 	}
-	for _, l := range after {
-		if isUnread {
-			delta[l]++
+	return out
+}
+
+type threadLabel struct{ thread, label string }
+
+// unreadThreads tells which labels count the conversations of ids as unread.
+// Gmail counts conversations, not messages, and leaves out trash and spam.
+func unreadThreads(tx *sql.Tx, accountID string, ids []string) (map[threadLabel]bool, error) {
+	rows, err := tx.Query(`SELECT DISTINCT m.thread_id, l.label_id FROM messages m
+		JOIN message_labels l ON l.account_id=m.account_id AND l.message_id=m.id
+		WHERE m.account_id=? AND m.unread=1 AND l.label_id<>'UNREAD'
+		AND m.thread_id IN (SELECT thread_id FROM messages WHERE account_id=? AND id IN (SELECT value FROM json_each(?)))
+		AND (l.label_id IN ('TRASH','SPAM') OR NOT EXISTS (SELECT 1 FROM message_labels x
+			WHERE x.account_id=m.account_id AND x.message_id=m.id AND x.label_id IN ('TRASH','SPAM')))`,
+		accountID, accountID, mustJSON(nonNil(ids)))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[threadLabel]bool{}
+	for rows.Next() {
+		var k threadLabel
+		if err := rows.Scan(&k.thread, &k.label); err != nil {
+			return nil, err
+		}
+		out[k] = true
+	}
+	return out, rows.Err()
+}
+
+func adjustUnread(tx execer, accountID, labelID string, delta int) error {
+	_, err := tx.Exec("UPDATE labels SET unread=MAX(0, unread+?) WHERE account_id=? AND id=?", delta, accountID, labelID)
+	return err
+}
+
+// ReplaceDraft records that a draft now lives in another message: Gmail gives
+// it a new one each time it is saved. Without a message the draft is gone.
+func (s *Store) ReplaceDraft(accountID, draftID, messageID string) error {
+	if draftID == "" {
+		return nil
+	}
+	if _, err := s.db.Exec("DELETE FROM messages WHERE account_id=? AND draft_id=? AND id<>?", accountID, draftID, messageID); err != nil {
+		return err
+	}
+	_, err := s.db.Exec("UPDATE messages SET draft_id=? WHERE account_id=? AND id=?", draftID, accountID, messageID)
+	return err
+}
+
+// ThreadsOf returns the conversations of cached messages, in order and
+// without repeats.
+func (s *Store) ThreadsOf(accountID string, ids []string) ([]model.ThreadRef, error) {
+	rows, err := s.db.Query("SELECT m.thread_id FROM json_each(?) j JOIN messages m ON m.account_id=? AND m.id=j.value ORDER BY j.key", mustJSON(nonNil(ids)), accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.ThreadRef
+	seen := map[string]bool{}
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, model.ThreadRef{AccountID: accountID, ThreadID: t})
 		}
 	}
-	for l, d := range delta {
-		if d == 0 || l == "UNREAD" {
-			continue
-		}
-		if _, err := tx.Exec("UPDATE labels SET unread=MAX(0, unread+?) WHERE account_id=? AND id=?", d, accountID, l); err != nil {
-			return err
-		}
-	}
-	return nil
+	return out, rows.Err()
 }
 
 func (s *Store) DeleteMessage(accountID, id string) error {
@@ -258,6 +408,15 @@ func (s *Store) KnownIDs(accountID string, ids []string) (map[string]bool, error
 	return out, nil
 }
 
+// bodySearchText is what search looks through in a message's content.
+func bodySearchText(html, text string) string {
+	if strings.TrimSpace(text) == "" {
+		text = gmail.HTMLToText(html)
+	}
+	r := []rune(strings.ToLower(text))
+	return string(r[:min(len(r), 20_000)])
+}
+
 // SaveBody caches a message's content.
 func (s *Store) SaveBody(accountID, id, html, text string, attachments []model.Attachment) error {
 	visible := 0
@@ -266,10 +425,42 @@ func (s *Store) SaveBody(accountID, id, html, text string, attachments []model.A
 			visible++
 		}
 	}
-	_, err := s.db.Exec(`UPDATE messages SET body_loaded=1, body_html=?, body_text=?, attachments_json=?, has_attachments=?,
-		search_text=search_text || ' ' || lower(substr(?,1,20000)) WHERE account_id=? AND id=?`,
-		html, text, mustJSON(attachments), boolInt(visible > 0), text, accountID, id)
+	m, err := s.Message(accountID, id)
+	if errors.Is(err, model.ErrNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	search := bodySearchText(html, text)
+	_, err = s.db.Exec(`UPDATE messages SET body_loaded=1, body_html=?, body_text=?, attachments_json=?, has_attachments=?,
+		body_search=?, search_text=? WHERE account_id=? AND id=?`,
+		html, text, mustJSON(attachments), boolInt(visible > 0), search, searchText(m)+" "+search, accountID, id)
 	return err
+}
+
+// indexHTMLBodies makes mail cached before version 3 searchable by its HTML.
+func indexHTMLBodies(tx *sql.Tx) error {
+	rows, err := tx.Query("SELECT rowid, body_html FROM messages WHERE body_loaded=1 AND trim(body_text)='' AND body_html<>''")
+	if err != nil {
+		return err
+	}
+	found := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var html string
+		if err := rows.Scan(&id, &html); err != nil {
+			rows.Close()
+			return err
+		}
+		found[id] = bodySearchText(html, "")
+	}
+	rows.Close()
+	for id, text := range found {
+		if _, err := tx.Exec("UPDATE messages SET body_search=?, search_text=search_text || ' ' || ? WHERE rowid=?", text, text, id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // SetDraftIDs records which messages are drafts and their draft ids.
@@ -290,7 +481,12 @@ func (s *Store) SetDraftIDs(accountID string, byMessage map[string]string) error
 	return tx.Commit()
 }
 
-const messageCols = `m.account_id, m.id, m.summary_json, m.body_loaded, m.body_html, m.body_text, m.attachments_json, m.draft_id, m.has_attachments, m.internal_date,
+const messageCols = `m.account_id, m.id, m.summary_json, m.body_loaded, m.body_html, m.body_text, m.attachments_json, ` + messageTail
+
+// summaryCols leaves the content out, which lists don't need.
+const summaryCols = `m.account_id, m.id, m.summary_json, m.body_loaded, '', '', '[]', ` + messageTail
+
+const messageTail = `m.draft_id, m.has_attachments, m.internal_date,
 	COALESCE((SELECT group_concat(label_id) FROM message_labels ml WHERE ml.account_id=m.account_id AND ml.message_id=m.id),'')`
 
 func scanMessage(row interface{ Scan(...any) error }, withBody bool) (model.Message, int64, error) {
@@ -338,7 +534,11 @@ func (s *Store) Message(accountID, id string) (model.Message, error) {
 
 // ThreadMessages returns a conversation's cached messages, oldest first.
 func (s *Store) ThreadMessages(accountID, threadID string, withBody bool) ([]model.Message, error) {
-	rows, err := s.db.Query("SELECT "+messageCols+" FROM messages m WHERE m.account_id=? AND m.thread_id=? ORDER BY m.internal_date, m.id", accountID, threadID)
+	cols := summaryCols
+	if withBody {
+		cols = messageCols
+	}
+	rows, err := s.db.Query("SELECT "+cols+" FROM messages m WHERE m.account_id=? AND m.thread_id=? ORDER BY m.internal_date, m.id", accountID, threadID)
 	if err != nil {
 		return nil, err
 	}
@@ -356,12 +556,17 @@ func (s *Store) ThreadMessages(accountID, threadID string, withBody bool) ([]mod
 
 // ---- Thread lists -----------------------------------------------------------
 
+// notHidden leaves out messages in Spam and Trash.
+const notHidden = `NOT EXISTS (SELECT 1 FROM message_labels x WHERE x.account_id=m.account_id AND x.message_id=m.id AND x.label_id IN ('SPAM','TRASH'))`
+
 func labelFilter(accountID, labelID string) (string, []any) {
 	var where []string
 	var args []any
-	if labelID == AllMail {
-		where = append(where, `NOT EXISTS (SELECT 1 FROM message_labels x WHERE x.account_id=m.account_id AND x.message_id=m.id AND x.label_id IN ('SPAM','TRASH'))`)
-	} else {
+	if labelID != "TRASH" && labelID != "SPAM" {
+		// Trashing leaves the other labels on, so they don't decide alone.
+		where = append(where, notHidden)
+	}
+	if labelID != AllMail {
 		where = append(where, `EXISTS (SELECT 1 FROM message_labels x WHERE x.account_id=m.account_id AND x.message_id=m.id AND x.label_id=?)`)
 		args = append(args, labelID)
 	}
@@ -408,25 +613,45 @@ func (s *Store) ListThreads(q model.ThreadQuery, me map[string]string) (model.Th
 		refs = append(refs, r)
 	}
 	rows.Close()
-	for _, r := range refs {
-		t, ok, err := s.summarize(r, q.LabelID, me)
-		if err != nil {
-			return page, err
-		}
-		if ok {
-			page.Threads = append(page.Threads, t)
-		}
-	}
-	return page, nil
+	page.Threads, err = s.ThreadSummaries(refs, q.LabelID == "TRASH" || q.LabelID == "SPAM", me)
+	return page, err
 }
 
 // ThreadSummaries summarizes the given conversations, in the order given.
-func (s *Store) ThreadSummaries(refs []model.ThreadRef, me map[string]string) ([]model.ThreadSummary, error) {
+// Trashed and spam messages are left out unless hidden is set.
+func (s *Store) ThreadSummaries(refs []model.ThreadRef, hidden bool, me map[string]string) ([]model.ThreadSummary, error) {
 	out := []model.ThreadSummary{}
-	for _, r := range refs {
-		t, ok, err := s.summarize(r, AllMail, me)
+	byThread := map[model.ThreadRef][]model.Message{}
+	for start := 0; start < len(refs); start += 200 {
+		chunk := refs[start:min(start+200, len(refs))]
+		args := make([]any, 0, 2*len(chunk))
+		for _, r := range chunk {
+			args = append(args, r.AccountID, r.ThreadID)
+		}
+		rows, err := s.db.Query("SELECT "+summaryCols+" FROM messages m WHERE (m.account_id, m.thread_id) IN (VALUES "+
+			strings.TrimSuffix(strings.Repeat("(?,?),", len(chunk)), ",")+") ORDER BY m.internal_date, m.id", args...)
 		if err != nil {
 			return nil, err
+		}
+		for rows.Next() {
+			m, _, err := scanMessage(rows, false)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			ref := model.ThreadRef{AccountID: m.AccountID, ThreadID: m.ThreadID}
+			byThread[ref] = append(byThread[ref], m)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	for _, r := range refs {
+		t, ok := summarize(r, byThread[r], hidden, me)
+		if !ok {
+			// Everything in it is in Trash or Spam, as with a search there.
+			t, ok = summarize(r, byThread[r], true, me)
 		}
 		if ok {
 			out = append(out, t)
@@ -435,16 +660,15 @@ func (s *Store) ThreadSummaries(refs []model.ThreadRef, me map[string]string) ([
 	return out, nil
 }
 
-func (s *Store) summarize(r model.ThreadRef, labelID string, me map[string]string) (model.ThreadSummary, bool, error) {
-	msgs, err := s.ThreadMessages(r.AccountID, r.ThreadID, false)
-	if err != nil {
-		return model.ThreadSummary{}, false, err
-	}
-	hidden := labelID != "TRASH" && labelID != "SPAM"
+func isHidden(m model.Message) bool {
+	return slices.Contains(m.LabelIDs, "TRASH") || slices.Contains(m.LabelIDs, "SPAM")
+}
+
+func summarize(r model.ThreadRef, msgs []model.Message, hidden bool, me map[string]string) (model.ThreadSummary, bool) {
 	t := model.ThreadSummary{AccountID: r.AccountID, ThreadID: r.ThreadID, Participants: []string{}, LabelIDs: []string{}}
 	var latest time.Time
 	for _, m := range msgs {
-		if hidden && (slices.Contains(m.LabelIDs, "TRASH") || slices.Contains(m.LabelIDs, "SPAM")) {
+		if !hidden && isHidden(m) {
 			continue
 		}
 		t.Count++
@@ -481,12 +705,12 @@ func (s *Store) summarize(r model.ThreadRef, labelID string, me map[string]strin
 		t.Participants = append(t.Participants, name)
 	}
 	if t.Count == 0 {
-		return t, false, nil
+		return t, false
 	}
 	if len(t.Participants) > 3 {
 		t.Participants = append(t.Participants[:1], t.Participants[len(t.Participants)-2:]...)
 	}
-	return t, true, nil
+	return t, true
 }
 
 // ThreadMessageIDs lists the message ids a thread action applies to. Trash
@@ -498,7 +722,7 @@ func (s *Store) ThreadMessageIDs(accountID, threadID string, includeHidden bool)
 	}
 	var ids []string
 	for _, m := range msgs {
-		if !includeHidden && (slices.Contains(m.LabelIDs, "TRASH") || slices.Contains(m.LabelIDs, "SPAM")) {
+		if !includeHidden && isHidden(m) {
 			continue
 		}
 		ids = append(ids, m.ID)
@@ -506,21 +730,88 @@ func (s *Store) ThreadMessageIDs(accountID, threadID string, includeHidden bool)
 	return ids, nil
 }
 
-// SearchLocal finds cached conversations whose text contains every term.
+// like matches text anywhere, taking % and _ literally.
+func like(text string) string {
+	return "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(text) + "%"
+}
+
+// folders are the names Gmail's in: and is: operators use.
+var folders = map[string]string{
+	"inbox": "INBOX", "trash": "TRASH", "spam": "SPAM", "sent": "SENT", "drafts": "DRAFT", "draft": "DRAFT",
+	"unread": "UNREAD", "starred": "STARRED", "important": "IMPORTANT",
+}
+
+// searchTerms splits a query into words, keeping "quoted text" together.
+func searchTerms(query string) []string {
+	var out []string
+	var cur strings.Builder
+	quoted := false
+	flush := func() {
+		if t := strings.TrimSpace(cur.String()); t != "" {
+			out = append(out, t)
+		}
+		cur.Reset()
+	}
+	for _, r := range query {
+		switch {
+		case r == '"':
+			quoted = !quoted
+		case !quoted && (r == ' ' || r == '\t' || r == '\n'):
+			flush()
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
+	return out
+}
+
+// SearchLocal finds cached conversations whose text contains every term. Of
+// Gmail's operators it knows in:, is:, from:, to:, subject: and
+// has:attachment.
 func (s *Store) SearchLocal(accountID, query string, limit int, me map[string]string) ([]model.ThreadSummary, error) {
-	terms := strings.Fields(strings.ToLower(query))
+	terms := searchTerms(strings.ToLower(query))
 	if len(terms) == 0 {
 		return []model.ThreadSummary{}, nil
 	}
 	var where []string
 	var args []any
+	hidden := false
+	match := func(column, text string) {
+		where, args = append(where, column+` LIKE ? ESCAPE '\'`), append(args, like(text))
+	}
 	for _, t := range terms {
-		where = append(where, "m.search_text LIKE ? ESCAPE '\\'")
-		args = append(args, "%"+strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(t)+"%")
+		op, value, _ := strings.Cut(t, ":")
+		switch {
+		case (op == "in" || op == "is") && folders[value] != "":
+			where = append(where, `EXISTS (SELECT 1 FROM message_labels x WHERE x.account_id=m.account_id AND x.message_id=m.id AND x.label_id=?)`)
+			args = append(args, folders[value])
+			hidden = hidden || value == "trash" || value == "spam"
+		case t == "in:anywhere":
+			hidden = true
+		case t == "is:read":
+			where = append(where, "m.unread=0")
+		case t == "has:attachment":
+			where = append(where, "m.has_attachments=1")
+		case op == "from" && value != "":
+			match("lower(COALESCE(json_extract(m.summary_json,'$.from.name'),'')||' '||COALESCE(json_extract(m.summary_json,'$.from.email'),''))", value)
+		case op == "to" && value != "":
+			match("lower(COALESCE(json_extract(m.summary_json,'$.to'),''))", value)
+		case op == "subject" && value != "":
+			match("lower(COALESCE(json_extract(m.summary_json,'$.subject'),''))", value)
+		default:
+			match("m.search_text", t)
+		}
+	}
+	if !hidden {
+		where = append(where, notHidden)
 	}
 	if accountID != "" {
 		where = append(where, "m.account_id=?")
 		args = append(args, accountID)
+	}
+	if len(where) == 0 {
+		where = append(where, "1")
 	}
 	rows, err := s.db.Query("SELECT m.account_id, m.thread_id, "+threadDate(AllMail)+" latest FROM messages m WHERE "+strings.Join(where, " AND ")+
 		" GROUP BY m.account_id, m.thread_id ORDER BY latest DESC LIMIT ?", append(args, limit)...)
@@ -538,13 +829,20 @@ func (s *Store) SearchLocal(accountID, query string, limit int, me map[string]st
 		refs = append(refs, r)
 	}
 	rows.Close()
-	return s.ThreadSummaries(refs, me)
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return s.ThreadSummaries(refs, hidden, me)
 }
 
-// RecentMessages lists the newest cached messages in a label, for the CLI.
-func (s *Store) RecentMessages(accountID, labelID string, limit int) ([]model.Message, error) {
+// RecentMessages lists the newest cached messages in a label, or only the
+// unread ones, for the CLI.
+func (s *Store) RecentMessages(accountID, labelID string, unread bool, limit int) ([]model.Message, error) {
 	where, args := labelFilter(accountID, labelID)
-	rows, err := s.db.Query("SELECT "+messageCols+" FROM messages m WHERE "+where+" ORDER BY m.internal_date DESC LIMIT ?", append(args, limit)...)
+	if unread {
+		where += " AND m.unread=1"
+	}
+	rows, err := s.db.Query("SELECT "+summaryCols+" FROM messages m WHERE "+where+" ORDER BY m.internal_date DESC LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -592,8 +890,9 @@ func (s *Store) ThreadsMissingBodies(accountID, labelID string, limit int) ([]st
 // ---- Contacts ---------------------------------------------------------------
 
 func (s *Store) Contacts(query string, limit int) ([]model.Address, error) {
-	q := "%" + strings.ToLower(strings.TrimSpace(query)) + "%"
-	rows, err := s.db.Query("SELECT email, name FROM contacts WHERE email LIKE ? OR lower(name) LIKE ? ORDER BY score DESC, last_seen DESC LIMIT ?", q, q, limit)
+	q := like(strings.ToLower(strings.TrimSpace(query)))
+	rows, err := s.db.Query(`SELECT email, MAX(name) FROM contacts WHERE email LIKE ? ESCAPE '\' OR lower(name) LIKE ? ESCAPE '\'
+		GROUP BY email ORDER BY SUM(score) DESC, MAX(last_seen) DESC LIMIT ?`, q, q, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -104,7 +104,7 @@ export function Sidebar({
     mailView?.labelId === labelId && mailView.accountId === accountId;
   const go = (labelId: string, accountId = scope) =>
     onView({ page: 'mail', accountId, labelId });
-  const custom = userLabels(labels, scope);
+  const custom = userLabels(labels, accounts, scope);
   // With several accounts the inbox entries above stand in for Inbox.
   const folders = FOLDERS.filter(
     (f) =>
@@ -231,10 +231,10 @@ export function Sidebar({
           <>
             <h3 className="mail-nav__heading">Labels</h3>
             <ul>
-              {custom.map((label) => (
+              {custom.map(({ label, title }) => (
                 <NavItem
                   key={`${label.accountId}/${label.id}`}
-                  label={label.name}
+                  label={title}
                   color={label.color ?? 'var(--muted)'}
                   count={label.unread}
                   bold

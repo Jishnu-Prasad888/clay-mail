@@ -101,10 +101,14 @@ func (s *Service) EnsureConfigured() error {
 }
 
 func (s *Service) SetClientID(id string) {
+	id = strings.TrimSpace(id)
 	s.mu.Lock()
-	s.clientID = strings.TrimSpace(id)
+	changed := s.clientID != id
+	s.clientID = id
 	s.mu.Unlock()
-	s.clearTokens()
+	if changed {
+		s.clearTokens()
+	}
 }
 
 func (s *Service) SetClientSecret(secret string) error {

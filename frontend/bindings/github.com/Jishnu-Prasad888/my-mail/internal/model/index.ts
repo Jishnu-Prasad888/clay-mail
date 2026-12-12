@@ -18,6 +18,8 @@ export type {
     QueueCounts,
     QueueInput,
     QueueItem,
+    SearchPage,
+    SearchProblem,
     SyncState,
     Thread,
     ThreadPage,

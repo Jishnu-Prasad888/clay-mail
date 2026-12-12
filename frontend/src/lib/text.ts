@@ -25,7 +25,6 @@ export function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
-/** HTML for plain text, with line breaks and links kept. */
 /** Splits a trailing sentence mark off a URL, keeping balanced brackets. */
 function trimUrl(url: string): [string, string] {
   let end = url.length;

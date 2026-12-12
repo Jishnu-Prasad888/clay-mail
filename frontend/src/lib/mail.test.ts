@@ -334,3 +334,31 @@ describe('visibleLabelIds', () => {
     ]);
   });
 });
+
+describe('embedded media', () => {
+  const show = (html: string) =>
+    buildEmailDoc(html, undefined, {
+      showImages: true,
+      showQuoted: false,
+      dark: false,
+      scripts: true,
+    }).html;
+
+  it('leaves a link where a frame or video was', () => {
+    const doc = show(
+      '<p>x</p><iframe src="//maps.example/m?a=1&amp;b=2"></iframe><video><source src="https://v.example/a.mp4">old</video>',
+    );
+    expect(doc).not.toMatch(/<(iframe|video|source)/);
+    expect(doc).toContain('href="https://maps.example/m?a=1&amp;b=2"');
+    expect(doc).toContain('Open embedded page from maps.example');
+    expect(doc).toContain('Open video from v.example');
+  });
+
+  it('drops hidden ones and those without a web address', () => {
+    const doc = show(
+      '<iframe src="https://t.example/1" width="1" height="1"></iframe><iframe src="https://t.example/2" style="display: none"></iframe><iframe src="javascript:go()"></iframe><object data="file:///etc/passwd"></object>',
+    );
+    expect(doc).not.toContain('in your browser');
+    expect(doc).not.toContain('t.example');
+  });
+});

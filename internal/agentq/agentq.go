@@ -9,6 +9,7 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Jishnu-Prasad888/my-mail/internal/gmail"
@@ -16,8 +17,6 @@ import (
 	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
 	"github.com/Jishnu-Prasad888/my-mail/internal/store"
 )
-
-const maxAttachments = 25 << 20
 
 // Request is what an agent submits.
 type Request struct {
@@ -35,6 +34,9 @@ type Request struct {
 	ReplyAll bool
 	Agent    string
 	Note     string
+	// Only for Revise: what to empty or take out before adding the above.
+	ClearCc, ClearBcc, ClearAttach bool
+	RemoveAttach                   []string // file names
 }
 
 // ResolveAccount picks the sending account.
@@ -148,6 +150,7 @@ func Submit(st *store.Store, dataDir string, r Request) (model.QueueItem, error)
 	id := store.NewQueueID()
 	atts, err := CopyAttachments(dataDir, id, r.Attach)
 	if err != nil {
+		_ = os.RemoveAll(paths.QueueAttachments(dataDir, id))
 		return model.QueueItem{}, err
 	}
 	in.Attachments = atts
@@ -185,10 +188,16 @@ func Revise(st *store.Store, dataDir, id string, r Request, note string) (model.
 			return cur, err
 		}
 	}
+	if r.ClearCc {
+		in.Cc = nil
+	}
 	if len(r.Cc) > 0 {
 		if in.Cc, err = model.NormalizeRecipients(r.Cc); err != nil {
 			return cur, err
 		}
+	}
+	if r.ClearBcc {
+		in.Bcc = nil
 	}
 	if len(r.Bcc) > 0 {
 		if in.Bcc, err = model.NormalizeRecipients(r.Bcc); err != nil {
@@ -201,25 +210,45 @@ func Revise(st *store.Store, dataDir, id string, r Request, note string) (model.
 	if r.Text != "" || r.HTML != "" {
 		in.BodyText, in.BodyHTML = r.Text, r.HTML
 	}
-	if len(r.Attach) > 0 {
-		atts, err := CopyAttachments(dataDir, id, r.Attach)
-		if err != nil {
-			return cur, err
+	if r.ClearAttach {
+		in.Attachments = nil
+	}
+	for _, name := range r.RemoveAttach {
+		i := slices.IndexFunc(in.Attachments, func(a model.AttachmentInput) bool { return a.Name == name })
+		if i < 0 {
+			return cur, model.Invalid("Message %s has no attachment named %s", id, name)
 		}
-		in.Attachments = append(in.Attachments, atts...)
+		in.Attachments = slices.Delete(slices.Clone(in.Attachments), i, i+1)
 	}
+	added, err := CopyAttachments(dataDir, id, r.Attach)
+	if err != nil {
+		return cur, err
+	}
+	in.Attachments = append(slices.Clone(in.Attachments), added...)
 	in.Agent, in.Note = cur.Agent, cur.Note
-	if err := in.Validate(); err != nil {
-		return cur, err
-	}
-	if _, err := st.UpdateQueueContent(id, in, from, model.QueuePending, model.QueueRejected); err != nil {
-		return cur, err
-	}
-	t := store.QueueTransition{To: model.QueuePending, From: []string{model.QueuePending, model.QueueRejected}}
+	edit := store.QueueEdit{Revision: cur.Revision, Resubmit: true}
 	if note != "" {
-		t.Note = &note
+		in.Note, edit.Note = note, &note
 	}
-	return st.TransitionQueue(id, t)
+	err = in.Validate()
+	if err == nil {
+		var item model.QueueItem
+		if item, err = st.UpdateQueueContent(id, in, from, edit); err == nil {
+			RemoveUnused(cur.Attachments, item.Attachments)
+			return item, nil
+		}
+	}
+	RemoveUnused(added, cur.Attachments)
+	return cur, err
+}
+
+// RemoveUnused deletes the stored copies in old that aren't in keep.
+func RemoveUnused(old, keep []model.AttachmentInput) {
+	for _, a := range old {
+		if a.Path != "" && !slices.ContainsFunc(keep, func(k model.AttachmentInput) bool { return k.Path == a.Path }) {
+			_ = os.Remove(a.Path)
+		}
+	}
 }
 
 // Withdraw discards an item that hasn't been sent.
@@ -228,32 +257,38 @@ func Withdraw(st *store.Store, id string) (model.QueueItem, error) {
 }
 
 // CopyAttachments copies files into the queue's own folder.
-func CopyAttachments(dataDir, queueID string, files []string) ([]model.AttachmentInput, error) {
-	out := []model.AttachmentInput{}
+func CopyAttachments(dataDir, queueID string, files []string) (out []model.AttachmentInput, err error) {
+	out = []model.AttachmentInput{}
+	defer func() {
+		if err != nil {
+			RemoveUnused(out, nil)
+			out = nil
+		}
+	}()
 	if len(files) == 0 {
 		return out, nil
 	}
 	dir := paths.QueueAttachments(dataDir, queueID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
+		return out, err
 	}
 	total := 0
 	for _, f := range files {
 		info, err := os.Stat(f)
 		if err != nil {
-			return nil, model.Invalid("Can't read attachment %s: %v", f, err)
+			return out, model.Invalid("Can't read attachment %s: %v", f, err)
 		}
 		if info.IsDir() {
-			return nil, model.Invalid("%s is a folder; attach files", f)
+			return out, model.Invalid("%s is a folder; attach files", f)
 		}
 		total += int(info.Size())
-		if total > maxAttachments {
-			return nil, model.Invalid("Attachments must add up to 25 MB or less")
+		if total > model.MaxAttachments {
+			return out, model.Invalid("Attachments must add up to 25 MB or less")
 		}
 		name := filepath.Base(f)
 		dst := uniquePath(dir, name)
 		if err := copyFile(f, dst); err != nil {
-			return nil, err
+			return out, err
 		}
 		out = append(out, model.AttachmentInput{Name: name, MimeType: mimeOf(name), Path: dst, Size: int(info.Size())})
 	}

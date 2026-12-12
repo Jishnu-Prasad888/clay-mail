@@ -1,4 +1,10 @@
-import { useEffect, useState, type ReactNode, isValidElement } from 'react';
+import {
+  isValidElement,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   Bot,
   Check,
@@ -20,7 +26,7 @@ import type {
   ThemeMode,
 } from '../domain';
 import { errorMessage } from '../lib/error';
-import { relativeSync } from '../lib/format';
+import { fileSize, relativeSync } from '../lib/format';
 import { ipc } from '../lib/ipc';
 import { accountColor } from '../lib/threads';
 import { Avatar } from './Avatar';
@@ -205,6 +211,62 @@ function SignatureEditor({
   );
 }
 
+/** Shows a color while it is being picked and saves it once it is chosen. */
+function AccentPicker({
+  value,
+  onPick,
+}: {
+  value: string;
+  onPick: (color: string) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const pick = useRef(onPick);
+  useEffect(() => {
+    pick.current = onPick;
+  });
+  useEffect(() => {
+    const element = input.current;
+    if (!element) return;
+    // React's onChange is the browser's "input" event, sent all along a drag.
+    const preview = () =>
+      document.documentElement.style.setProperty('--accent', element.value);
+    const save = () => pick.current(element.value);
+    element.addEventListener('input', preview);
+    element.addEventListener('change', save);
+    return () => {
+      element.removeEventListener('input', preview);
+      element.removeEventListener('change', save);
+    };
+  }, []);
+  useEffect(() => {
+    if (input.current) input.current.value = value;
+  }, [value]);
+  return (
+    <input
+      ref={input}
+      type="color"
+      aria-label="Custom accent color"
+      defaultValue={value}
+    />
+  );
+}
+
+/** Where the command-line tool stands, in words. */
+function cliStatus(cli: CLIInfo | undefined): string {
+  if (!cli) return 'Checking…';
+  if (!cli.found)
+    return 'Not found next to the app. Build it with: wails3 task build:cli';
+  if (cli.onPath)
+    return `Ready: claymail is on your PATH (${cli.installed ? cli.installPath : cli.path})`;
+  if (cli.installed)
+    return `Installed at ${cli.installPath}, but that folder isn’t on your PATH. Add it in your shell’s settings, or use the full path.`;
+  if (cli.blocked)
+    return `${cli.installPath} already exists and wasn’t put there by Clay Mail. Move it away first. The tool itself is at ${cli.path}`;
+  if (cli.broken)
+    return `The link at ${cli.installPath} points to a file that is gone. Repair it to use ${cli.path}`;
+  return `Found at ${cli.path}`;
+}
+
 const AGENT_EXAMPLE = `claymail send --to dana@example.com \\
   --subject "Thursday's review" \\
   --body "Hi Dana, ..." \\
@@ -233,12 +295,15 @@ export function SettingsPage({
   const [removing, setRemoving] = useState<Account>();
   const [cli, setCli] = useState<CLIInfo>();
   const [installing, setInstalling] = useState(false);
+  const [cache, setCache] = useState<number>();
+  const [clearing, setClearing] = useState<'ask' | 'busy'>();
   const configured =
     Boolean(oauthConfiguration.clientId) &&
     oauthConfiguration.clientSecretConfigured;
 
   useEffect(() => {
     void ipc.cliInfo().then(setCli, () => undefined);
+    void ipc.cacheSize().then(setCache, () => undefined);
   }, []);
   useEffect(() => {
     if (section)
@@ -248,8 +313,11 @@ export function SettingsPage({
   }, [section]);
 
   const muted = new Set(preferences.mutedAccountIds);
-  const command =
-    cli?.installed || cli?.onPath ? 'claymail' : (cli?.path ?? 'claymail');
+  const command = cli?.onPath
+    ? 'claymail'
+    : cli?.installed
+      ? cli.installPath
+      : (cli?.path ?? 'claymail');
 
   return (
     <div className="settings-page">
@@ -417,13 +485,13 @@ export function SettingsPage({
           />
           <Toggle
             label="Show images from the web"
-            description="Images can tell senders when you opened their mail. Off: ask before loading them."
+            description="Images can tell senders when you opened their mail. Never in Spam. Off: ask before loading them."
             checked={preferences.loadRemoteImages}
             onChange={(loadRemoteImages) => onUpdate({ loadRemoteImages })}
           />
           <Toggle
             label="Run scripts in mail"
-            description="Scripts run walled off from the app and your accounts, but can contact the web. Off: they are removed."
+            description="Scripts run walled off from the app and your accounts, but can contact the web. Never in Spam. Off: they are removed."
             checked={preferences.runMailScripts}
             onChange={(runMailScripts) => onUpdate({ runMailScripts })}
           />
@@ -495,17 +563,13 @@ export function SettingsPage({
                   onClick={() => onUpdate({ accentColor: color })}
                 />
               ))}
-              <input
-                type="color"
-                aria-label="Custom accent color"
+              <AccentPicker
                 value={
                   /^#[0-9a-f]{6}$/i.test(preferences.accentColor)
                     ? preferences.accentColor
                     : '#0b57d0'
                 }
-                onChange={(event) =>
-                  onUpdate({ accentColor: event.target.value })
-                }
+                onPick={(accentColor) => onUpdate({ accentColor })}
               />
             </span>
           </Row>
@@ -528,7 +592,7 @@ export function SettingsPage({
         <Section id="notifications" title="Notifications">
           <Toggle
             label="New mail notifications"
-            description="New mail in your inbox appears as a system notification, even when the window is closed"
+            description="New mail in your inbox appears as a system notification, even when the window is closed. Off also silences agent drafts."
             checked={preferences.notificationsEnabled}
             onChange={(notificationsEnabled) =>
               onUpdate({ notificationsEnabled })
@@ -553,6 +617,7 @@ export function SettingsPage({
           <Toggle
             label="Agent drafts"
             description="Notify when an agent puts mail in the approval queue"
+            disabled={!preferences.notificationsEnabled}
             checked={preferences.notifyQueue}
             onChange={(notifyQueue) => onUpdate({ notifyQueue })}
           />
@@ -565,19 +630,8 @@ export function SettingsPage({
             <strong>Approval queue</strong> — nothing is sent until you approve
             it.
           </p>
-          <Row
-            label="Command-line tool"
-            description={
-              cli === undefined
-                ? 'Checking…'
-                : !cli.found
-                  ? 'Not found next to the app. Build it with: wails3 task build:cli'
-                  : cli.installed || cli.onPath
-                    ? `Ready: claymail is on your PATH (${cli.installed ? cli.installPath : cli.path})`
-                    : `Found at ${cli.path}`
-            }
-          >
-            {cli?.found && !cli.installed && !cli.onPath && (
+          <Row label="Command-line tool" description={cliStatus(cli)}>
+            {cli?.found && !cli.installed && !cli.onPath && !cli.blocked && (
               <button
                 type="button"
                 className="outlined-button"
@@ -594,7 +648,7 @@ export function SettingsPage({
                     .finally(() => setInstalling(false));
                 }}
               >
-                <Terminal size={16} /> Add to PATH
+                <Terminal size={16} /> {cli.broken ? 'Repair' : 'Add to PATH'}
               </button>
             )}
           </Row>
@@ -672,6 +726,23 @@ export function SettingsPage({
               ))}
             </select>
           </Row>
+          <Row
+            label="Stored mail"
+            description={
+              cache === undefined
+                ? 'Checking…'
+                : `${fileSize(cache)} on this computer. The text of old messages is removed above 500 MB and downloaded again when you open them.`
+            }
+          >
+            <button
+              type="button"
+              className="outlined-button"
+              disabled={!cache || clearing === 'busy'}
+              onClick={() => setClearing('ask')}
+            >
+              <Trash2 size={16} /> Clear
+            </button>
+          </Row>
           <Toggle
             label="Keep running in the background"
             description="Closing the window keeps sync, notifications and the approval queue going from the system tray"
@@ -696,6 +767,25 @@ export function SettingsPage({
           </p>
         </Section>
       </div>
+      {clearing === 'ask' && (
+        <ConfirmDialog
+          title="Clear stored mail?"
+          message="Removes the text of messages from this computer, not from Gmail. They download again when you open them, so you need to be online to read them."
+          confirm="Clear"
+          onCancel={() => setClearing(undefined)}
+          onConfirm={() => {
+            setClearing('busy');
+            ipc
+              .clearCache()
+              .then(() => ipc.cacheSize())
+              .then(setCache)
+              .catch((reason: unknown) =>
+                onError(errorMessage(reason, 'Could not clear stored mail.')),
+              )
+              .finally(() => setClearing(undefined));
+          }}
+        />
+      )}
       {removing && (
         <ConfirmDialog
           title={`Remove ${removing.email}?`}

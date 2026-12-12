@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  CloudOff,
   Inbox,
   Mail,
   MailOpen,
@@ -22,7 +23,8 @@ import type { Account, Label, ThreadSummary } from '../domain';
 import { listDate } from '../lib/format';
 import { labelName, visibleLabelIds } from '../lib/labels';
 import { accountColor, threadKey } from '../lib/threads';
-import { Menu, type MenuItem } from './ui/Menu';
+import { labelItems } from './labelItems';
+import { Menu } from './ui/Menu';
 import { anchorOf, type Anchor } from './ui/layers';
 
 export type ThreadAction =
@@ -56,7 +58,12 @@ type ThreadListProps = {
   labels: readonly Label[];
   showAccount: boolean;
   emptyText: string;
+  /** What the list leaves out or where it comes from, such as offline. */
+  notices?: readonly string[];
+  /** Says what more there is to load. */
+  olderText: string;
   onOpen: (thread: ThreadSummary) => void;
+  onCursor: (index: number) => void;
   onSelect: (keys: ReadonlySet<string>) => void;
   onAction: (action: ThreadAction, threads: readonly ThreadSummary[]) => void;
   onLabel: (
@@ -104,7 +111,10 @@ export function ThreadList({
   labels,
   showAccount,
   emptyText,
+  notices = [],
+  olderText,
   onOpen,
+  onCursor,
   onSelect,
   onAction,
   onLabel,
@@ -116,6 +126,7 @@ export function ThreadList({
   const [moreMenu, setMoreMenu] = useState<Anchor>();
   const [labelMenu, setLabelMenu] = useState<Anchor>();
   const chosen = threads.filter((t) => selected.has(threadKey(t)));
+  const canDelete = labelId === 'TRASH' || labelId === 'SPAM';
   const allChosen = threads.length > 0 && chosen.length === threads.length;
   const someUnread = chosen.some((t) => t.unread);
   const accountOf = (id: string) => accounts.find((a) => a.id === id);
@@ -123,31 +134,41 @@ export function ThreadList({
   const selectWhere = (test: (t: ThreadSummary) => boolean) =>
     onSelect(new Set(threads.filter(test).map(threadKey)));
 
-  const labelItems = (): MenuItem[] => {
-    const accountIds = new Set(chosen.map((t) => t.accountId));
-    const usable = labels.filter(
-      (l) => l.type === 'user' && !l.hidden && accountIds.has(l.accountId),
-    );
-    if (usable.length === 0)
-      return [
-        { label: 'No labels yet', disabled: true, onSelect: () => undefined },
-      ];
-    return usable.map((label) => {
-      const on = chosen.every((t) => t.labelIds.includes(label.id));
-      return {
-        label:
-          accountIds.size > 1
-            ? `${label.name} (${accountOf(label.accountId)?.email ?? ''})`
-            : label.name,
-        checked: on,
-        onSelect: () =>
-          onLabel(
-            chosen.filter((t) => t.accountId === label.accountId),
-            label,
-            !on,
+  // The row at the cursor is the one Tab reaches; arrows and j/k move it.
+  const rows = useRef<HTMLDivElement>(null);
+  const tabRow = Math.min(cursor, threads.length - 1);
+  const lastCursor = useRef(cursor);
+  useEffect(() => {
+    if (lastCursor.current === cursor) return;
+    lastCursor.current = cursor;
+    const list = rows.current;
+    const row = list?.querySelector<HTMLElement>('[data-cursor="true"]');
+    if (!list || !row) return;
+    // Only follow keys: a click must not move the list under the mouse.
+    if (document.documentElement.dataset.nav === 'keys')
+      row.scrollIntoView({ block: 'nearest' });
+    if (list.contains(document.activeElement))
+      row
+        .querySelector<HTMLElement>('.thread-row__subject')
+        ?.focus({ preventScroll: true });
+  }, [cursor]);
+  const onRowKey = (event: KeyboardEvent, thread: ThreadSummary) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === 'Enter' || event.key === ' ') onOpen(thread);
+    else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      document.documentElement.dataset.nav = 'keys';
+      onCursor(
+        Math.max(
+          0,
+          Math.min(
+            threads.length - 1,
+            tabRow + (event.key === 'ArrowDown' ? 1 : -1),
           ),
-      };
-    });
+        ),
+      );
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
   };
 
   return (
@@ -292,7 +313,18 @@ export function ThreadList({
 
       {loading && <div className="loading-bar loading-bar--top" />}
 
-      <div className="thread-rows" role="list">
+      {notices.length > 0 && (
+        <div className="list-notice" role="status">
+          <CloudOff size={16} />
+          <div>
+            {notices.map((notice) => (
+              <p key={notice}>{notice}</p>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="thread-rows" role="list" ref={rows}>
         {threads.length === 0 && !loading && (
           <div className="empty-state">
             <Inbox size={40} strokeWidth={1.4} />
@@ -323,6 +355,7 @@ export function ThreadList({
               >
                 <input
                   type="checkbox"
+                  tabIndex={tabRow === index ? 0 : -1}
                   aria-label={`Select conversation ${thread.subject || '(no subject)'}`}
                   checked={isSelected}
                   onChange={() => {
@@ -335,6 +368,7 @@ export function ThreadList({
                 <button
                   type="button"
                   className="star-button"
+                  tabIndex={tabRow === index ? 0 : -1}
                   data-on={thread.starred}
                   aria-label={thread.starred ? 'Unstar' : 'Star'}
                   aria-pressed={thread.starred}
@@ -395,11 +429,24 @@ export function ThreadList({
                           : undefined
                       }
                     >
-                      {labelName(id, labels)}
+                      {labelName(id, labels, thread.accountId)}
                     </span>
                   );
                 })}
-                <span className="thread-row__subject">
+                <span
+                  className="thread-row__subject"
+                  role="button"
+                  tabIndex={tabRow === index ? 0 : -1}
+                  aria-label={[
+                    thread.unread ? 'Unread' : '',
+                    thread.subject || '(no subject)',
+                    thread.participants.join(', '),
+                    listDate(thread.date),
+                  ]
+                    .filter(Boolean)
+                    .join(', ')}
+                  onKeyDown={(event) => onRowKey(event, thread)}
+                >
                   {thread.subject || '(no subject)'}
                 </span>
                 <span className="thread-row__snippet">
@@ -451,10 +498,10 @@ export function ThreadList({
                 <button
                   type="button"
                   className="icon-button icon-button--small"
-                  aria-label={labelId === 'TRASH' ? 'Delete forever' : 'Delete'}
-                  title={labelId === 'TRASH' ? 'Delete forever' : 'Delete'}
+                  aria-label={canDelete ? 'Delete forever' : 'Delete'}
+                  title={canDelete ? 'Delete forever' : 'Delete'}
                   onClick={() =>
-                    onAction(labelId === 'TRASH' ? 'delete' : 'trash', [thread])
+                    onAction(canDelete ? 'delete' : 'trash', [thread])
                   }
                 >
                   <Trash2 size={17} />
@@ -487,7 +534,7 @@ export function ThreadList({
               ) : (
                 <ChevronDown size={16} />
               )}
-              Load older mail from Gmail
+              {olderText}
             </button>
           </div>
         )}
@@ -543,7 +590,7 @@ export function ThreadList({
           anchor={labelMenu}
           label="Label as"
           onClose={() => setLabelMenu(undefined)}
-          items={labelItems()}
+          items={labelItems(chosen, labels, accounts, onLabel)}
         />
       )}
     </section>

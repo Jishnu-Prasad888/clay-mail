@@ -23,6 +23,8 @@ type TopBarProps = {
   searchQuery: string;
   focusSearch: number;
   onSearch: (query: string) => void;
+  /** Leaves the search results. */
+  onCloseSearch: () => void;
   onMenu: () => void;
   onSync: () => void;
   onSettings: () => void;
@@ -39,6 +41,7 @@ export function TopBar({
   searchQuery,
   focusSearch,
   onSearch,
+  onCloseSearch,
   onMenu,
   onSync,
   onSettings,
@@ -58,6 +61,11 @@ export function TopBar({
   useEffect(() => {
     if (focusSearch > 0) input.current?.focus();
   }, [focusSearch]);
+
+  const clear = () => {
+    setDraft('');
+    if (searchQuery) onCloseSearch();
+  };
 
   const current = accounts.find((a) => a.id === scope);
   const needsReauth = accounts.some((a) => a.needsReauth);
@@ -112,7 +120,8 @@ export function TopBar({
         role="search"
         onSubmit={(event) => {
           event.preventDefault();
-          onSearch(draft.trim());
+          if (draft.trim()) onSearch(draft.trim());
+          else clear();
         }}
       >
         <button
@@ -131,8 +140,7 @@ export function TopBar({
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
-              setDraft('');
-              onSearch('');
+              clear();
               event.currentTarget.blur();
             }
           }}
@@ -142,10 +150,7 @@ export function TopBar({
             type="button"
             className="icon-button icon-button--small"
             aria-label="Clear search"
-            onClick={() => {
-              setDraft('');
-              onSearch('');
-            }}
+            onClick={clear}
           >
             <X size={18} />
           </button>

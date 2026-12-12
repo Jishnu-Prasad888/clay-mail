@@ -1,10 +1,13 @@
 [Desktop Entry]
-Type=Application
-Name=clay-mail
-Exec=clay-mail
-Icon=clay-mail
-Categories=Office;Email;Network;
-Terminal=false
-Keywords=wails
 Version=1.0
-StartupNotify=false
+Type=Application
+Name=Clay Mail
+GenericName=Email
+Comment=Gmail on your desktop, with an approval queue for agent-written mail
+Exec=clay-mail %u
+Icon=clay-mail
+Terminal=false
+Categories=Network;Email;
+Keywords=mail;email;gmail;inbox;
+MimeType=x-scheme-handler/mailto;
+StartupWMClass=clay-mail

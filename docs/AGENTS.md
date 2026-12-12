@@ -33,7 +33,9 @@ The JSON result has an "id" such as "q-7mx2kp9a". Keep it.
 - sent: done. "sentMessageId" is the Gmail id.
 - rejected: read "feedback" — the user's reason. Fix the message with
   `claymail queue revise ID --body - --note "what changed"`; it goes back to pending.
-  Don't send a new copy; revise the rejected one.
+  Don't send a new copy; revise the rejected one. Options you leave out keep
+  their value, and --attach adds files. To take something out, use --clear-cc,
+  --clear-bcc, --remove-attach NAME (repeatable) or --clear-attach.
 - discarded: the user doesn't want it. Don't resend it.
 - pending with "error": Gmail refused it after approval; the error says why.
 

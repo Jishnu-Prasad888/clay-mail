@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { useLayoutEffect } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { MessageBody } from './MessageBody';
@@ -127,5 +127,73 @@ describe('MessageBody', () => {
     }
     render(<Early />);
     expect(screen.getByTitle('Message content').style.height).toBe('270px');
+  });
+
+  it('never shows images or runs scripts in spam', () => {
+    render(
+      <MessageBody
+        html="<img src='https://t.example/p.gif'><script>go()</script>"
+        allowImages
+        allowScripts
+        spam
+        dark={false}
+        onLink={() => undefined}
+      />,
+    );
+    const frame = screen.getByTitle<HTMLIFrameElement>('Message content');
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(frame.getAttribute('srcdoc')).not.toContain('go()');
+    expect(frame.getAttribute('srcdoc')).toContain('img-src data: blob:;');
+    expect(screen.queryByRole('button', { name: 'Show images' })).toBeNull();
+  });
+
+  it('passes shortcut keys on, but only from its own frame script', () => {
+    const onKey = vi.fn();
+    render(
+      <MessageBody
+        text="hi"
+        allowImages={false}
+        dark={false}
+        onKey={onKey}
+        onLink={() => undefined}
+      />,
+    );
+    const frame = screen.getByTitle<HTMLIFrameElement>('Message content');
+    post(frame, { claymail: 'no', type: 'key', key: 'e', repeat: false });
+    post(frame, {
+      claymail: tokenOf(frame),
+      type: 'key',
+      key: 'j',
+      repeat: true,
+    });
+    expect(onKey.mock.calls).toEqual([['j', true]]);
+  });
+
+  it('puts the mail back without scripts when another page takes its place', () => {
+    vi.useFakeTimers();
+    render(
+      <MessageBody
+        html="<p>Bill</p><script>go()</script>"
+        allowImages={false}
+        allowScripts
+        dark={false}
+        onLink={() => undefined}
+      />,
+    );
+    const frame = () => screen.getByTitle<HTMLIFrameElement>('Message content');
+    const wait = () =>
+      act(() => {
+        vi.advanceTimersByTime(5000);
+      });
+    fireEvent.load(frame());
+    post(frame(), { claymail: tokenOf(frame()), type: 'here' });
+    wait();
+    expect(screen.queryByRole('alert')).toBeNull();
+    fireEvent.load(frame()); // now something that doesn't answer
+    wait();
+    expect(screen.getByRole('alert')).toHaveTextContent(/turned off/);
+    expect(frame().getAttribute('srcdoc')).toContain('Bill');
+    expect(frame().getAttribute('srcdoc')).not.toContain('go()');
+    vi.useRealTimers();
   });
 });

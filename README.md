@@ -11,17 +11,21 @@ A fast desktop client for Gmail, built with [Wails v3](https://v3.wails.io) (Go)
   - Reading pane to the right, or full-width conversations.
   - Bulk select, archive, delete, spam, read/unread, label, and delete forever.
   - Paging, plus "Load older mail" that fetches further back from Gmail.
-  - Gmail search syntax. Results fall back to the local cache when offline.
+  - Gmail search syntax. When Gmail can't be reached, the app searches the mail stored on this computer and says so.
   - Keyboard shortcuts in Gmail's style (press `?`).
 - **Reading**
   - Mail renders in a sandboxed frame that can't reach the app. Its own scripts run there by default; you can turn them off in Settings.
   - Remote images load by default. Turn that off in Settings to block them until you choose "Show images".
+  - Mail in Spam never loads images or runs scripts, whatever the settings.
+  - Embedded pages and videos show as links. Mailing lists have an Unsubscribe button.
   - Quoted history is trimmed. Attachments download to your Downloads folder.
 - **Writing**
   - Floating compose windows that you can minimize or expand.
   - Rich-text editor, attachments by picker or drag-and-drop, and recipient autocomplete from your mail.
   - Reply, reply all and forward. Each account gets its own signature.
   - Drafts autosave to Gmail. Undo send lasts up to 30 seconds.
+  - Asks before sending without a subject, or when you mention an attachment and there isn't one.
+  - Opens `mailto:` links, if you make Clay Mail your default mail app.
 - **Multiple accounts**
   - All inboxes together, or one account at a time.
   - Each account has its own labels and unread counts.
@@ -30,7 +34,7 @@ A fast desktop client for Gmail, built with [Wails v3](https://v3.wails.io) (Go)
   - New-mail notifications. You can mute them per account.
   - Tray icon with an unread and approval count.
   - Start at login (it starts quietly in the tray), keep running in the background, and single instance.
-- **Sync**: incremental sync with the Gmail History API, and an offline queue that retries changes when you're back online.
+- **Sync**: incremental sync with the Gmail History API, and an offline queue that retries changes when you're back online. Changes Gmail refuses are put back, and the app tells you. Stored message text is kept under 500 MB; Settings shows its size and can clear it.
 - **Appearance**: light, dark and system themes, accent color, and comfortable or compact density.
 
 ## The approval queue (for your agents)
@@ -63,7 +67,7 @@ The first-run screen walks you through these steps:
 
 1. Create a project in [Google Cloud Console](https://console.cloud.google.com/projectcreate).
 2. Enable the **Gmail API**.
-3. Configure the consent screen. Testing mode is fine for personal use, but add every account you sign in with as a **test user**.
+3. Configure the consent screen. Testing mode is fine for personal use, but add every account you sign in with as a **test user**. Google ends sign-ins after 7 days while the app is in testing, so you have to reconnect each week. Publishing the app on the consent screen's **Audience** page avoids that.
 4. Create an OAuth client of type **Desktop app** and download its JSON file.
 5. Drop the file onto the app, or paste the client ID and secret.
 
@@ -96,8 +100,12 @@ Data lives in `~/.local/share/app.claymail.desktop` on Linux (`mail.sqlite3`, pl
 ## Packaging
 
 ```bash
-wails3 package           # .deb, .rpm and AppImage on Linux; packages install claymail too
+wails3 package           # .deb, .rpm, Arch package and AppImage on Linux, all with claymail
 ```
+
+The version lives in `internal/version/VERSION`; `build/config.yml` has to say the same, and a test checks it.
+
+Pull requests run every check on GitHub Actions (`.github/workflows/check.yml`).
 
 ## Architecture
 
@@ -110,3 +118,7 @@ The Go side (`main.go`, `service.go`, `desktop.go` and `internal/`) owns:
 - `desktop.go`: notifications, the tray, autostart, and watching for new agent drafts.
 
 `cmd/claymail` is the agent CLI. The React frontend calls the generated bindings in `frontend/bindings` and listens for these backend events: `sync-state-changed`, `data-changed`, `auth-progress`, `open-target` and `tray-action`.
+
+## License
+
+[MIT](LICENSE)

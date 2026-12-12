@@ -4,13 +4,14 @@ const groups: { title: string; items: [string, string][] }[] = [
   {
     title: 'Navigation',
     items: [
-      ['j / k', 'Newer / older conversation'],
+      ['j / k', 'Older / newer conversation'],
       ['o or Enter', 'Open conversation'],
       ['u or Esc', 'Back to the list'],
       ['g then i', 'Go to Inbox'],
       ['g then s', 'Go to Starred'],
       ['g then d', 'Go to Drafts'],
       ['g then t', 'Go to Sent'],
+      ['g then a', 'Go to All Mail'],
       ['g then q', 'Go to the approval queue'],
     ],
   },
@@ -24,7 +25,7 @@ const groups: { title: string; items: [string, string][] }[] = [
       ['s', 'Star / unstar'],
       ['Shift+I', 'Mark as read'],
       ['Shift+U', 'Mark as unread'],
-      ['z', 'Undo last action'],
+      ['z', 'Undo last action or sending'],
     ],
   },
   {
