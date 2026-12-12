@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=clay-mail
+Exec=clay-mail
+Icon=clay-mail
+Categories=Office;Email;Network;
+Terminal=false
+Keywords=wails
+Version=1.0
+StartupNotify=false

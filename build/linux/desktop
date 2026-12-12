@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Name=Clay Mail
+Comment=Gmail on your desktop, with an approval queue for agent-written mail
+Exec=/usr/local/bin/clay-mail %u
+Terminal=false
+Type=Application
+Icon=clay-mail
+Categories=Office;Email;Network;
+StartupWMClass=clay-mail

@@ -1,0 +1,975 @@
+// Package syncer keeps the local cache in step with Gmail: a full sync for a
+// new account, incremental history sync after that, and the upload queue for
+// local changes and outgoing mail.
+package syncer
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Jishnu-Prasad888/my-mail/internal/gmail"
+	"github.com/Jishnu-Prasad888/my-mail/internal/google"
+	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/my-mail/internal/store"
+)
+
+const (
+	initialInbox = 200
+	initialAll   = 200
+	pageSize     = 100
+	workers      = 8
+	// Mail older than this when it arrives through history is not announced.
+	notifyWindow = 6 * time.Hour
+)
+
+// Notifier receives engine events.
+type Notifier interface {
+	SyncState(model.SyncState)
+	DataChanged(kinds []string)
+	Error(message string)
+	NewMail(account model.Account, messages []model.Message)
+	SendFailed(subject, message string)
+}
+
+type Engine struct {
+	store    *store.Store
+	client   *google.Client
+	notifier Notifier
+
+	locks   sync.Map // accountID → *sync.Mutex
+	flushMu sync.Mutex
+	wake    chan struct{}
+	flush   chan time.Duration
+
+	countsMu   sync.Mutex
+	countsAt   map[string]time.Time
+	syncingAll sync.Mutex
+}
+
+func New(s *store.Store, c *google.Client, n Notifier) *Engine {
+	return &Engine{store: s, client: c, notifier: n, wake: make(chan struct{}, 1), flush: make(chan time.Duration, 8), countsAt: map[string]time.Time{}}
+}
+
+func (e *Engine) lock(accountID string) *sync.Mutex {
+	v, _ := e.locks.LoadOrStore(accountID, &sync.Mutex{})
+	return v.(*sync.Mutex)
+}
+
+// SyncSoon asks the loop for a sync without waiting for it.
+func (e *Engine) SyncSoon() {
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
+}
+
+// FlushSoon uploads pending changes after delay.
+func (e *Engine) FlushSoon(delay time.Duration) {
+	select {
+	case e.flush <- delay:
+	default:
+	}
+}
+
+// Run syncs every interval() and uploads changes as they become due.
+func (e *Engine) Run(ctx context.Context, interval func() time.Duration) {
+	timer := time.NewTimer(interval())
+	defer timer.Stop()
+	flushTimer := time.NewTimer(time.Hour)
+	defer flushTimer.Stop()
+	armFlush := func(d time.Duration) {
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
+			}
+		}
+		flushTimer.Reset(d)
+	}
+	if at, ok := e.store.NextMutationAt(); ok {
+		armFlush(max(time.Until(at), 500*time.Millisecond))
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			e.SyncAll(ctx)
+			timer.Reset(interval())
+		case <-e.wake:
+			e.SyncAll(ctx)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(interval())
+		case d := <-e.flush:
+			armFlush(d)
+		case <-flushTimer.C:
+			changed := e.Flush(ctx)
+			if at, ok := e.store.NextMutationAt(); ok {
+				armFlush(max(time.Until(at), 500*time.Millisecond))
+			}
+			if changed {
+				// Pull the server's view of what was just uploaded.
+				go func() {
+					time.Sleep(1500 * time.Millisecond)
+					e.SyncSoon()
+				}()
+			}
+		}
+	}
+}
+
+type Summary struct {
+	Errors []string
+}
+
+// SyncAll syncs every account in parallel.
+func (e *Engine) SyncAll(ctx context.Context) Summary {
+	e.syncingAll.Lock()
+	defer e.syncingAll.Unlock()
+	accounts, err := e.store.Accounts()
+	if err != nil {
+		return Summary{Errors: []string{err.Error()}}
+	}
+	e.Flush(ctx)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var sum Summary
+	for _, a := range accounts {
+		if a.NeedsReauth {
+			continue
+		}
+		wg.Go(func() {
+			if err := e.SyncAccount(ctx, a.ID); err != nil {
+				mu.Lock()
+				sum.Errors = append(sum.Errors, a.Email+": "+errText(err))
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	e.publishState()
+	return sum
+}
+
+func errText(err error) string {
+	if api, ok := google.AsAPIError(err); ok {
+		return api.Message
+	}
+	var v *model.ValidationError
+	if errors.As(err, &v) {
+		return v.Message
+	}
+	return err.Error()
+}
+
+func (e *Engine) publishState() {
+	if st, err := e.store.SyncOverview(); err == nil {
+		e.notifier.SyncState(st)
+	}
+}
+
+// SyncAccount brings one account up to date.
+func (e *Engine) SyncAccount(ctx context.Context, accountID string) error {
+	mu := e.lock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	_ = e.store.SetSyncStatus(accountID, "syncing", "")
+	e.publishState()
+	err := e.syncAccount(ctx, accountID)
+	switch {
+	case err == nil:
+		_ = e.store.SetSyncStatus(accountID, "idle", "")
+	case isOffline(err):
+		_ = e.store.SetSyncStatus(accountID, "offline", "You're offline. Changes will upload when you reconnect.")
+	case errors.Is(err, context.Canceled):
+		_ = e.store.SetSyncStatus(accountID, "idle", "")
+	default:
+		_ = e.store.SetSyncStatus(accountID, "error", errText(err))
+	}
+	e.publishState()
+	return err
+}
+
+func isOffline(err error) bool {
+	api, ok := google.AsAPIError(err)
+	return ok && api.Offline()
+}
+
+func (e *Engine) syncAccount(ctx context.Context, accountID string) error {
+	labelsChanged, err := e.syncLabels(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	history, err := e.store.HistoryID(accountID)
+	if err != nil {
+		return err
+	}
+	changed := false
+	if history == "" {
+		if err := e.fullSync(ctx, accountID); err != nil {
+			return err
+		}
+		changed = true
+	} else {
+		changed, err = e.incremental(ctx, accountID, history)
+		if api, ok := google.AsAPIError(err); ok && api.NotFound() {
+			// History this old is gone; start over.
+			if err := e.resetAccount(accountID); err != nil {
+				return err
+			}
+			if err := e.fullSync(ctx, accountID); err != nil {
+				return err
+			}
+			changed = true
+		} else if err != nil {
+			return err
+		}
+	}
+	if changed || labelsChanged || e.countsStale(accountID) {
+		e.refreshCounts(ctx, accountID)
+		_ = e.syncDrafts(ctx, accountID)
+		e.notifier.DataChanged([]string{"labels", "messages"})
+	}
+	e.prefetch(ctx, accountID)
+	return nil
+}
+
+// prefetch downloads the content of recent inbox mail, so it reads offline
+// and agents can read it through the CLI.
+func (e *Engine) prefetch(ctx context.Context, accountID string) {
+	threads, err := e.store.ThreadsMissingBodies(accountID, "INBOX", 15)
+	if err != nil {
+		return
+	}
+	for _, t := range threads {
+		if ctx.Err() != nil || e.FetchThread(ctx, accountID, t) != nil {
+			return
+		}
+	}
+}
+
+func (e *Engine) resetAccount(accountID string) error {
+	msgs, err := e.store.RecentMessages(accountID, store.AllMail, 1_000_000)
+	if err != nil {
+		return err
+	}
+	for _, m := range msgs {
+		_ = e.store.DeleteMessage(accountID, m.ID)
+	}
+	_ = e.store.ClearCursors(accountID)
+	return e.store.SetHistoryID(accountID, "")
+}
+
+// ---- Labels -----------------------------------------------------------------
+
+func (e *Engine) syncLabels(ctx context.Context, accountID string) (bool, error) {
+	resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, nil, "labels"))
+	if err != nil {
+		return false, err
+	}
+	before, _ := e.store.Labels()
+	var labels []model.Label
+	for _, raw := range model.Arr(resp, "labels") {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		l := model.Label{
+			ID:        model.Str(m, "id"),
+			AccountID: accountID,
+			Name:      model.Str(m, "name"),
+			Type:      model.Str(m, "type"),
+			Total:     -1, // keep the counts we have
+			Hidden:    model.Str(m, "labelListVisibility") == "labelHide",
+		}
+		if c := model.Obj(m, "color"); c != nil {
+			l.Color, l.TextColor = model.Str(c, "backgroundColor"), model.Str(c, "textColor")
+		}
+		labels = append(labels, l)
+	}
+	if err := e.store.ReplaceLabels(accountID, labels); err != nil {
+		return false, err
+	}
+	count := 0
+	for _, l := range before {
+		if l.AccountID == accountID {
+			count++
+		}
+	}
+	return count != len(labels), nil
+}
+
+func (e *Engine) countsStale(accountID string) bool {
+	e.countsMu.Lock()
+	defer e.countsMu.Unlock()
+	return time.Since(e.countsAt[accountID]) > 5*time.Minute
+}
+
+// refreshCounts asks Gmail for unread/total counts of the labels shown in
+// the sidebar.
+func (e *Engine) refreshCounts(ctx context.Context, accountID string) {
+	labels, err := e.store.Labels()
+	if err != nil {
+		return
+	}
+	var ids []string
+	for _, l := range labels {
+		if l.AccountID != accountID {
+			continue
+		}
+		if l.Type == "user" || slices.Contains([]string{"INBOX", "DRAFT", "SPAM", "STARRED", "IMPORTANT", "SENT", "TRASH", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"}, l.ID) {
+			ids = append(ids, l.ID)
+		}
+	}
+	if len(ids) > 60 {
+		ids = ids[:60]
+	}
+	parallel(ctx, ids, func(id string) {
+		resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, nil, "labels", id))
+		if err != nil {
+			return
+		}
+		unread, total := model.Num(resp, "threadsUnread"), model.Num(resp, "threadsTotal")
+		if id == "DRAFT" {
+			unread, total = model.Num(resp, "messagesTotal"), model.Num(resp, "messagesTotal")
+		}
+		_ = e.store.SetLabelCounts(accountID, id, unread, total)
+	})
+	e.countsMu.Lock()
+	e.countsAt[accountID] = time.Now()
+	e.countsMu.Unlock()
+}
+
+func (e *Engine) syncDrafts(ctx context.Context, accountID string) error {
+	byMessage := map[string]string{}
+	q := url.Values{"maxResults": {"500"}}
+	for {
+		resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, q, "drafts"))
+		if err != nil {
+			return err
+		}
+		for _, raw := range model.Arr(resp, "drafts") {
+			if d, ok := raw.(map[string]any); ok {
+				byMessage[model.Str(model.Obj(d, "message"), "id")] = model.Str(d, "id")
+			}
+		}
+		next := model.Str(resp, "nextPageToken")
+		if next == "" {
+			break
+		}
+		q.Set("pageToken", next)
+	}
+	return e.store.SetDraftIDs(accountID, byMessage)
+}
+
+// ---- Full and incremental sync -----------------------------------------------
+
+type listing struct {
+	ids  []string
+	next string
+}
+
+func (e *Engine) list(ctx context.Context, accountID, labelID, query, pageToken string, limit int) (listing, error) {
+	var out listing
+	q := url.Values{"maxResults": {strconv.Itoa(min(limit, 500))}}
+	if labelID != "" && labelID != store.AllMail {
+		q.Set("labelIds", labelID)
+	}
+	if query != "" {
+		q.Set("q", query)
+	}
+	if pageToken != "" {
+		q.Set("pageToken", pageToken)
+	}
+	if labelID == "TRASH" || labelID == "SPAM" {
+		q.Set("includeSpamTrash", "true")
+	}
+	for len(out.ids) < limit {
+		resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, q, "messages"))
+		if err != nil {
+			return out, err
+		}
+		for _, raw := range model.Arr(resp, "messages") {
+			if m, ok := raw.(map[string]any); ok {
+				out.ids = append(out.ids, model.Str(m, "id"))
+			}
+		}
+		out.next = model.Str(resp, "nextPageToken")
+		if out.next == "" {
+			break
+		}
+		q.Set("pageToken", out.next)
+	}
+	return out, nil
+}
+
+func (e *Engine) fullSync(ctx context.Context, accountID string) error {
+	profile, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, nil, "profile"))
+	if err != nil {
+		return err
+	}
+	historyID := model.Str(profile, "historyId")
+	seen := map[string]bool{}
+	var ids []string
+	add := func(list []string) {
+		for _, id := range list {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	for _, spec := range []struct {
+		label string
+		limit int
+	}{{"INBOX", initialInbox}, {store.AllMail, initialAll}, {"DRAFT", 50}, {"STARRED", 50}} {
+		l, err := e.list(ctx, accountID, spec.label, "", "", spec.limit)
+		if err != nil {
+			return err
+		}
+		add(l.ids)
+		_ = e.store.SetCursor(accountID, spec.label, l.next, l.next == "")
+	}
+	if _, err := e.fetchMetadata(ctx, accountID, ids, false); err != nil {
+		return err
+	}
+	e.notifier.DataChanged([]string{"messages"})
+	return e.store.SetHistoryID(accountID, historyID)
+}
+
+// fetchMetadata downloads list-row data for ids not cached yet (or all ids
+// when refresh is set).
+func (e *Engine) fetchMetadata(ctx context.Context, accountID string, ids []string, refresh bool) ([]model.Message, error) {
+	if !refresh {
+		known, err := e.store.KnownIDs(accountID, ids)
+		if err != nil {
+			return nil, err
+		}
+		ids = slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return known[id] })
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	q := url.Values{"format": {"metadata"}, "metadataHeaders": gmail.MetadataHeaders}
+	var mu sync.Mutex
+	var firstErr error
+	var msgs []model.Message
+	var dates []int64
+	parallel(ctx, ids, func(id string) {
+		raw, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, q, "messages", id))
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
+			if api, ok := google.AsAPIError(err); ok && api.NotFound() {
+				return
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+			return
+		}
+		msgs = append(msgs, gmail.Summary(accountID, raw))
+		dates = append(dates, gmail.InternalDate(raw))
+	})
+	// Keep what arrived even if some requests failed.
+	for start := 0; start < len(msgs); start += 100 {
+		end := min(start+100, len(msgs))
+		if err := e.store.UpsertMessages(msgs[start:end], dates[start:end]); err != nil {
+			return nil, err
+		}
+	}
+	return msgs, firstErr
+}
+
+func parallel(ctx context.Context, items []string, fn func(string)) {
+	ch := make(chan string)
+	var wg sync.WaitGroup
+	for range min(workers, len(items)) {
+		wg.Go(func() {
+			for id := range ch {
+				fn(id)
+			}
+		})
+	}
+	for _, it := range items {
+		if ctx.Err() != nil {
+			break
+		}
+		ch <- it
+	}
+	close(ch)
+	wg.Wait()
+}
+
+type labelDelta struct {
+	id     string
+	add    []string
+	remove []string
+	full   []string // set when the full label list is known
+}
+
+func (e *Engine) incremental(ctx context.Context, accountID, start string) (bool, error) {
+	q := url.Values{"startHistoryId": {start}, "maxResults": {"500"}}
+	var added []string
+	addedLabels := map[string][]string{}
+	deleted := map[string]bool{}
+	var deltas []labelDelta
+	latest := start
+	for {
+		resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, q, "history"))
+		if err != nil {
+			return false, err
+		}
+		for _, raw := range model.Arr(resp, "history") {
+			h, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			for _, it := range model.Arr(h, "messagesAdded") {
+				if m := model.Obj(asJSON(it), "message"); m != nil {
+					id := model.Str(m, "id")
+					added = append(added, id)
+					addedLabels[id] = model.Strs(m, "labelIds")
+					delete(deleted, id)
+				}
+			}
+			for _, it := range model.Arr(h, "messagesDeleted") {
+				if m := model.Obj(asJSON(it), "message"); m != nil {
+					deleted[model.Str(m, "id")] = true
+				}
+			}
+			for _, it := range model.Arr(h, "labelsAdded") {
+				j := asJSON(it)
+				m := model.Obj(j, "message")
+				deltas = append(deltas, labelDelta{id: model.Str(m, "id"), add: model.Strs(j, "labelIds"), full: model.Strs(m, "labelIds")})
+			}
+			for _, it := range model.Arr(h, "labelsRemoved") {
+				j := asJSON(it)
+				m := model.Obj(j, "message")
+				deltas = append(deltas, labelDelta{id: model.Str(m, "id"), remove: model.Strs(j, "labelIds"), full: model.Strs(m, "labelIds")})
+			}
+		}
+		if h := model.Str(resp, "historyId"); h != "" {
+			latest = h
+		}
+		next := model.Str(resp, "nextPageToken")
+		if next == "" {
+			break
+		}
+		q.Set("pageToken", next)
+	}
+	if len(added) == 0 && len(deleted) == 0 && len(deltas) == 0 {
+		return false, e.store.SetHistoryID(accountID, latest)
+	}
+
+	for id := range deleted {
+		if err := e.store.DeleteMessage(accountID, id); err != nil {
+			return false, err
+		}
+	}
+	added = slices.DeleteFunc(added, func(id string) bool { return deleted[id] })
+	fresh, err := e.fetchMetadata(ctx, accountID, added, false)
+	if err != nil {
+		return false, err
+	}
+	known, err := e.store.KnownIDs(accountID, collectIDs(deltas))
+	if err != nil {
+		return false, err
+	}
+	var unknown []string
+	for _, d := range deltas {
+		if deleted[d.id] {
+			continue
+		}
+		if !known[d.id] {
+			unknown = append(unknown, d.id)
+			continue
+		}
+		if d.full != nil {
+			_ = e.store.SetMessageLabels(accountID, d.id, d.full)
+		} else {
+			_, _ = e.store.ModifyLabels(accountID, []string{d.id}, d.add, d.remove)
+		}
+	}
+	// A label change on mail older than the cache (for example a search
+	// result starred elsewhere) brings it in.
+	if _, err := e.fetchMetadata(ctx, accountID, unknown, false); err != nil {
+		return false, err
+	}
+	e.announce(accountID, fresh)
+	return true, e.store.SetHistoryID(accountID, latest)
+}
+
+func asJSON(v any) model.JSON {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+func collectIDs(deltas []labelDelta) []string {
+	out := make([]string, 0, len(deltas))
+	for _, d := range deltas {
+		out = append(out, d.id)
+	}
+	return out
+}
+
+// announce reports newly arrived unread inbox mail.
+func (e *Engine) announce(accountID string, msgs []model.Message) {
+	var fresh []model.Message
+	for _, m := range msgs {
+		if !m.Unread || !slices.Contains(m.LabelIDs, "INBOX") || slices.Contains(m.LabelIDs, "SENT") || slices.Contains(m.LabelIDs, "DRAFT") {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, m.Date); err == nil && time.Since(t) > notifyWindow {
+			continue
+		}
+		fresh = append(fresh, m)
+	}
+	if len(fresh) == 0 {
+		return
+	}
+	if acc, err := e.store.Account(accountID); err == nil {
+		e.notifier.NewMail(acc, fresh)
+	}
+}
+
+// ---- On-demand fetches --------------------------------------------------------
+
+// LoadMore fetches the next page of older mail for a label. It returns how
+// many messages arrived and whether more remain.
+func (e *Engine) LoadMore(ctx context.Context, accountID, labelID string) (int, bool, error) {
+	token, exhausted, ok, err := e.store.Cursor(accountID, labelID)
+	if err != nil {
+		return 0, false, err
+	}
+	if exhausted {
+		return 0, false, nil
+	}
+	if !ok {
+		// Never listed: start from the top; cached mail is skipped.
+		token = ""
+	}
+	l, err := e.list(ctx, accountID, labelID, "", token, pageSize)
+	if err != nil {
+		return 0, true, err
+	}
+	msgs, err := e.fetchMetadata(ctx, accountID, l.ids, false)
+	if err != nil {
+		return len(msgs), true, err
+	}
+	if err := e.store.SetCursor(accountID, labelID, l.next, l.next == ""); err != nil {
+		return 0, true, err
+	}
+	return len(msgs), l.next != "", nil
+}
+
+// HasMore reports whether Gmail has older mail for a label than the cache.
+func (e *Engine) HasMore(accountID, labelID string) bool {
+	_, exhausted, ok, err := e.store.Cursor(accountID, labelID)
+	if err != nil {
+		return false
+	}
+	return !ok || !exhausted
+}
+
+// Search runs a Gmail search and caches the results.
+func (e *Engine) Search(ctx context.Context, accountID, query string, limit int) ([]model.ThreadRef, error) {
+	l, err := e.list(ctx, accountID, "", query, "", limit)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := e.fetchMetadata(ctx, accountID, l.ids, false); err != nil {
+		return nil, err
+	}
+	var refs []model.ThreadRef
+	seen := map[string]bool{}
+	for _, id := range l.ids {
+		m, err := e.store.Message(accountID, id)
+		if err != nil || seen[m.ThreadID] {
+			continue
+		}
+		seen[m.ThreadID] = true
+		refs = append(refs, model.ThreadRef{AccountID: accountID, ThreadID: m.ThreadID})
+	}
+	return refs, nil
+}
+
+// FetchThread downloads a conversation's full content into the cache.
+func (e *Engine) FetchThread(ctx context.Context, accountID, threadID string) error {
+	resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, url.Values{"format": {"full"}}, "threads", threadID))
+	if err != nil {
+		return err
+	}
+	for _, raw := range model.Arr(resp, "messages") {
+		m := asJSON(raw)
+		if m == nil {
+			continue
+		}
+		summary := gmail.Summary(accountID, m)
+		body := gmail.ParseBody(m)
+		summary.HasAttachments = len(body.Attachments) > 0
+		if err := e.store.UpsertMessage(summary, gmail.InternalDate(m)); err != nil {
+			return err
+		}
+		html := e.inlineImages(ctx, accountID, summary.ID, body)
+		if err := e.store.SaveBody(accountID, summary.ID, html, body.Text, append(body.Attachments, inlineList(body)...)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func inlineList(b gmail.Body) []model.Attachment {
+	var out []model.Attachment
+	for _, a := range b.Inline {
+		if a.Inline && strings.HasPrefix(a.MimeType, "image/") {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// inlineImages swaps cid: references for data URLs so the sandboxed view can
+// show embedded images without network access.
+func (e *Engine) inlineImages(ctx context.Context, accountID, messageID string, b gmail.Body) string {
+	html := b.HTML
+	if html == "" || !strings.Contains(strings.ToLower(html), "cid:") {
+		return html
+	}
+	for cid, att := range b.Inline {
+		if !strings.HasPrefix(att.MimeType, "image/") || att.Size > 3<<20 {
+			continue
+		}
+		data, ok := b.InlineData[cid]
+		if !ok && att.ID != "" && !strings.HasPrefix(att.ID, "part:") {
+			resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, nil, "messages", messageID, "attachments", att.ID))
+			if err != nil {
+				continue
+			}
+			data = gmail.Decode(model.Str(resp, "data"))
+		}
+		if len(data) == 0 {
+			continue
+		}
+		uri := "data:" + att.MimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
+		html = strings.ReplaceAll(html, "cid:"+cid, uri)
+	}
+	return html
+}
+
+// Attachment downloads an attachment's bytes.
+func (e *Engine) Attachment(ctx context.Context, accountID, messageID, attachmentID string) ([]byte, error) {
+	if partID, ok := strings.CutPrefix(attachmentID, "part:"); ok {
+		raw, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, url.Values{"format": {"full"}}, "messages", messageID))
+		if err != nil {
+			return nil, err
+		}
+		if data := findPart(model.Obj(raw, "payload"), partID); data != "" {
+			return gmail.Decode(data), nil
+		}
+		return nil, model.NotFound("attachment")
+	}
+	resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, nil, "messages", messageID, "attachments", attachmentID))
+	if err != nil {
+		return nil, err
+	}
+	return gmail.Decode(model.Str(resp, "data")), nil
+}
+
+func findPart(part model.JSON, id string) string {
+	if part == nil {
+		return ""
+	}
+	if model.Str(part, "partId") == id {
+		return model.Str(model.Obj(part, "body"), "data")
+	}
+	for _, c := range model.Arr(part, "parts") {
+		if d := findPart(asJSON(c), id); d != "" {
+			return d
+		}
+	}
+	return ""
+}
+
+// ---- Drafts -------------------------------------------------------------------
+
+// SaveDraft creates or updates a Gmail draft and returns its id.
+func (e *Engine) SaveDraft(ctx context.Context, accountID, draftID, threadID string, raw []byte) (string, error) {
+	msg := model.JSON{"raw": gmail.EncodeRaw(raw)}
+	if threadID != "" {
+		msg["threadId"] = threadID
+	}
+	var resp model.JSON
+	var err error
+	if draftID == "" {
+		resp, err = e.client.Do(ctx, accountID, http.MethodPost, google.URL(google.GmailAPI, nil, "drafts"), model.JSON{"message": msg}, "")
+	} else {
+		resp, err = e.client.Do(ctx, accountID, http.MethodPut, google.URL(google.GmailAPI, nil, "drafts", draftID), model.JSON{"id": draftID, "message": msg}, "")
+	}
+	if err != nil {
+		return "", err
+	}
+	if m := model.Obj(resp, "message"); m != nil {
+		_, _ = e.fetchMetadata(ctx, accountID, []string{model.Str(m, "id")}, true)
+	}
+	e.SyncSoon()
+	return model.Str(resp, "id"), nil
+}
+
+func (e *Engine) DeleteDraft(ctx context.Context, accountID, draftID string) error {
+	_, err := e.client.Do(ctx, accountID, http.MethodDelete, google.URL(google.GmailAPI, nil, "drafts", draftID), nil, "")
+	if api, ok := google.AsAPIError(err); ok && api.NotFound() {
+		return nil
+	}
+	return err
+}
+
+// ---- Upload queue -------------------------------------------------------------
+
+// Flush uploads due changes. It reports whether anything was uploaded.
+func (e *Engine) Flush(ctx context.Context) bool {
+	e.flushMu.Lock()
+	defer e.flushMu.Unlock()
+	did := false
+	for {
+		due, err := e.store.DueMutations(50)
+		if err != nil || len(due) == 0 {
+			return did
+		}
+		progressed := false
+		for _, m := range due {
+			err := e.apply(ctx, m)
+			if err == nil {
+				_ = e.store.MutationDone(m.ID)
+				did, progressed = true, true
+				continue
+			}
+			api, isAPI := google.AsAPIError(err)
+			transient := errors.Is(err, context.DeadlineExceeded) || (isAPI && (api.Transient() || api.Offline()))
+			if transient && m.Attempts < 50 {
+				backoff := time.Duration(min(1<<min(m.Attempts, 8), 300)) * time.Second
+				_ = e.store.MutationRetry(m.ID, errText(err), time.Now().Add(backoff))
+				continue
+			}
+			_ = e.store.MutationDone(m.ID)
+			progressed = true
+			e.failed(ctx, m, err)
+		}
+		if !progressed || ctx.Err() != nil {
+			return did
+		}
+	}
+}
+
+func (e *Engine) failed(ctx context.Context, m store.Mutation, err error) {
+	if m.Op != "send" {
+		e.notifier.Error("Couldn't update Gmail: " + errText(err))
+		e.SyncSoon() // put the server's state back
+		return
+	}
+	subject := model.Str(m.Payload, "subject")
+	if qid := model.Str(m.Payload, "queueId"); qid != "" {
+		msg := "Gmail refused to send it: " + errText(err)
+		_, _ = e.store.TransitionQueue(qid, store.QueueTransition{To: model.QueuePending, From: []string{model.QueueSending}, Error: &msg})
+		e.notifier.DataChanged([]string{"queue"})
+		e.notifier.SendFailed(subject, msg+" It's back in the approval queue.")
+		return
+	}
+	// Keep the message: save it as a draft so nothing is lost.
+	raw, _ := base64.URLEncoding.DecodeString(model.Str(m.Payload, "raw"))
+	note := "It was saved to Drafts."
+	if _, derr := e.SaveDraft(ctx, m.AccountID, model.Str(m.Payload, "draftId"), model.Str(m.Payload, "threadId"), raw); derr != nil {
+		note = "It couldn't be saved as a draft either."
+	}
+	e.notifier.SendFailed(subject, errText(err)+". "+note)
+}
+
+func chunks(ids []string, n int) [][]string {
+	var out [][]string
+	for len(ids) > n {
+		out = append(out, ids[:n])
+		ids = ids[n:]
+	}
+	if len(ids) > 0 {
+		out = append(out, ids)
+	}
+	return out
+}
+
+func (e *Engine) apply(ctx context.Context, m store.Mutation) error {
+	ids := model.Strs(m.Payload, "ids")
+	switch m.Op {
+	case "modify":
+		for _, c := range chunks(ids, 1000) {
+			body := model.JSON{"ids": c, "addLabelIds": nonNil(model.Strs(m.Payload, "add")), "removeLabelIds": nonNil(model.Strs(m.Payload, "remove"))}
+			if _, err := e.client.Do(ctx, m.AccountID, http.MethodPost, google.URL(google.GmailAPI, nil, "messages", "batchModify"), body, ""); err != nil {
+				return err
+			}
+		}
+	case "trash", "untrash":
+		for _, id := range ids {
+			_, err := e.client.Do(ctx, m.AccountID, http.MethodPost, google.URL(google.GmailAPI, nil, "messages", id, m.Op), nil, "")
+			if api, ok := google.AsAPIError(err); ok && api.NotFound() {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+	case "delete":
+		for _, c := range chunks(ids, 1000) {
+			if _, err := e.client.Do(ctx, m.AccountID, http.MethodPost, google.URL(google.GmailAPI, nil, "messages", "batchDelete"), model.JSON{"ids": c}, ""); err != nil {
+				return err
+			}
+		}
+	case "send":
+		return e.send(ctx, m)
+	default:
+		return fmt.Errorf("unknown change %q", m.Op)
+	}
+	return nil
+}
+
+func nonNil(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
+}
+
+func (e *Engine) send(ctx context.Context, m store.Mutation) error {
+	body := model.JSON{"raw": model.Str(m.Payload, "raw")}
+	if t := model.Str(m.Payload, "threadId"); t != "" {
+		body["threadId"] = t
+	}
+	resp, err := e.client.Do(ctx, m.AccountID, http.MethodPost, google.URL(google.GmailAPI, nil, "messages", "send"), body, "")
+	if err != nil {
+		return err
+	}
+	sentID := model.Str(resp, "id")
+	if d := model.Str(m.Payload, "draftId"); d != "" {
+		_ = e.DeleteDraft(ctx, m.AccountID, d)
+	}
+	_, _ = e.fetchMetadata(ctx, m.AccountID, []string{sentID}, true)
+	if qid := model.Str(m.Payload, "queueId"); qid != "" {
+		empty := ""
+		_, _ = e.store.TransitionQueue(qid, store.QueueTransition{To: model.QueueSent, From: []string{model.QueueSending}, SentID: &sentID, Error: &empty, Decided: true})
+		e.notifier.DataChanged([]string{"queue"})
+	}
+	e.notifier.DataChanged([]string{"messages", "sent"})
+	return nil
+}
