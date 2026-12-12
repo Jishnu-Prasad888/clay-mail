@@ -387,9 +387,11 @@ func (s *Store) Enqueue(m Mutation, delay time.Duration) (int64, error) {
 	return res.LastInsertId()
 }
 
-// DueMutations returns changes ready to upload, oldest first.
+// DueMutations returns changes ready to upload, oldest first. Those of an
+// account that has to be reconnected wait until it is.
 func (s *Store) DueMutations(limit int) ([]Mutation, error) {
-	rows, err := s.db.Query("SELECT id,account_id,op,payload,attempts FROM mutations WHERE not_before<=? ORDER BY id LIMIT ?",
+	rows, err := s.db.Query(`SELECT id,account_id,op,payload,attempts FROM mutations WHERE state='queued' AND not_before<=?
+		AND account_id NOT IN (SELECT id FROM accounts WHERE needs_reauth=1) ORDER BY id LIMIT ?`,
 		time.Now().UTC().Format(time.RFC3339Nano), limit)
 	if err != nil {
 		return nil, err
@@ -414,11 +416,41 @@ func (s *Store) DueMutations(limit int) ([]Mutation, error) {
 // NextMutationAt is when the next delayed change becomes due.
 func (s *Store) NextMutationAt() (time.Time, bool) {
 	var v sql.NullString
-	if err := s.db.QueryRow("SELECT MIN(not_before) FROM mutations").Scan(&v); err != nil || !v.Valid {
+	if err := s.db.QueryRow(`SELECT MIN(not_before) FROM mutations WHERE state='queued'
+		AND account_id NOT IN (SELECT id FROM accounts WHERE needs_reauth=1)`).Scan(&v); err != nil || !v.Valid {
 		return time.Time{}, false
 	}
 	t, err := time.Parse(time.RFC3339Nano, v.String)
 	return t, err == nil
+}
+
+// ClaimMutation marks a change as being uploaded. It reports false when the
+// change was cancelled in the meantime.
+func (s *Store) ClaimMutation(id int64) (bool, error) {
+	res, err := s.db.Exec("UPDATE mutations SET state='uploading' WHERE id=? AND state='queued'", id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ReleaseMutation puts a claimed change back without counting an attempt.
+func (s *Store) ReleaseMutation(id int64) error {
+	_, err := s.db.Exec("UPDATE mutations SET state='queued' WHERE id=?", id)
+	return err
+}
+
+// ReleaseMutations puts back changes whose upload a crash or quit interrupted.
+func (s *Store) ReleaseMutations() error {
+	_, err := s.db.Exec("UPDATE mutations SET state='queued' WHERE state='uploading'")
+	return err
+}
+
+// SetMutationPayload records how far an upload got.
+func (s *Store) SetMutationPayload(id int64, payload model.JSON) error {
+	_, err := s.db.Exec("UPDATE mutations SET payload=? WHERE id=?", mustJSON(payload), id)
+	return err
 }
 
 func (s *Store) MutationDone(id int64) error {
@@ -427,11 +459,13 @@ func (s *Store) MutationDone(id int64) error {
 }
 
 func (s *Store) MutationRetry(id int64, message string, at time.Time) error {
-	_, err := s.db.Exec("UPDATE mutations SET attempts=attempts+1, last_error=?, not_before=? WHERE id=?", message, at.UTC().Format(time.RFC3339Nano), id)
+	_, err := s.db.Exec("UPDATE mutations SET state='queued', attempts=attempts+1, last_error=?, not_before=? WHERE id=?", message, at.UTC().Format(time.RFC3339Nano), id)
 	return err
 }
 
-// CancelMutation removes a change that has not been uploaded yet.
+// CancelMutation removes a change that has not been uploaded yet. It reports
+// false once an upload has started, and for mail also after a failed try:
+// Google may have sent it even though no answer arrived.
 func (s *Store) CancelMutation(id int64) (Mutation, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -440,7 +474,7 @@ func (s *Store) CancelMutation(id int64) (Mutation, bool, error) {
 	defer tx.Rollback()
 	var m Mutation
 	var payload string
-	err = tx.QueryRow("SELECT id,account_id,op,payload FROM mutations WHERE id=?", id).Scan(&m.ID, &m.AccountID, &m.Op, &payload)
+	err = tx.QueryRow("SELECT id,account_id,op,payload FROM mutations WHERE id=? AND state='queued' AND (op<>'send' OR attempts=0)", id).Scan(&m.ID, &m.AccountID, &m.Op, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, false, nil
 	}
