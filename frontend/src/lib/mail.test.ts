@@ -362,3 +362,20 @@ describe('embedded media', () => {
     expect(doc).not.toContain('t.example');
   });
 });
+
+it('says so when images from stylesheets or srcset are held back', () => {
+  const blocked = (html: string) =>
+    buildEmailDoc(html, undefined, {
+      showImages: false,
+      showQuoted: false,
+      dark: false,
+    }).blockedImages;
+  expect(
+    blocked('<style>.a{background:url(https://x.example/a.png)}</style><p>'),
+  ).toBe(true);
+  expect(blocked('<img srcset="https://x.example/a.png 2x">')).toBe(true);
+  expect(
+    blocked('<style>.a{background:url(data:image/png;base64,AA)}</style><p>'),
+  ).toBe(false);
+  expect(blocked('<img src="data:image/png;base64,AA//BB">')).toBe(false);
+});

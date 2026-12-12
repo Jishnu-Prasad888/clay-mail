@@ -14,6 +14,7 @@ import {
   ReplyAll,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Star,
   Tag,
   Trash2,
@@ -42,6 +43,9 @@ type ThreadViewProps = {
   labels: readonly Label[];
   allowImages: boolean;
   allowScripts: boolean;
+  /** Addresses whose mail may load images and run scripts. */
+  allowedSenders: readonly string[];
+  onAllowSender: (email: string, allowed: boolean) => void;
   dark: boolean;
   fullWidth: boolean;
   onClose: () => void;
@@ -107,6 +111,8 @@ function MessageCard({
   me,
   allowImages,
   allowScripts,
+  senderAllowed,
+  onAllowSender,
   dark,
   onToggle,
   onReply,
@@ -125,6 +131,8 @@ function MessageCard({
   me?: Account;
   allowImages: boolean;
   allowScripts: boolean;
+  senderAllowed: boolean;
+  onAllowSender: (allowed: boolean) => void;
   dark: boolean;
   onToggle: () => void;
   onReply: (mode: ReplyMode) => void;
@@ -272,6 +280,12 @@ function MessageCard({
           allowImages={allowImages}
           allowScripts={allowScripts}
           spam={spam}
+          sender={{
+            email: message.from.email,
+            confirmed: message.senderCheck === 'pass',
+            allowed: senderAllowed,
+            onAllow: () => onAllowSender(true),
+          }}
           dark={dark}
           onLink={onLink}
         />
@@ -319,6 +333,15 @@ function MessageCard({
               icon: <Mail size={16} />,
               onSelect: onUnread,
             },
+            ...(senderAllowed
+              ? [
+                  {
+                    label: 'Stop allowing this sender’s images and scripts',
+                    icon: <ShieldOff size={16} />,
+                    onSelect: () => onAllowSender(false),
+                  },
+                ]
+              : []),
           ]}
         />
       )}
@@ -334,6 +357,8 @@ export function ThreadView({
   labels,
   allowImages,
   allowScripts,
+  allowedSenders,
+  onAllowSender,
   dark,
   fullWidth,
   onClose,
@@ -620,6 +645,12 @@ export function ThreadView({
                 onRetry={onRetry}
                 allowImages={allowImages}
                 allowScripts={allowScripts}
+                senderAllowed={allowedSenders.includes(
+                  message.from.email.toLowerCase(),
+                )}
+                onAllowSender={(allowed) =>
+                  onAllowSender(message.from.email, allowed)
+                }
                 dark={dark}
                 onToggle={() => {
                   const next = new Set(expanded);

@@ -229,6 +229,14 @@ export function Send($in: model$0.ComposeInput): $CancellablePromise<number> {
 }
 
 /**
+ * SetSenderAllowed remembers whether a sender's mail may load images from the
+ * web and run its scripts. It returns the new list.
+ */
+export function SetSenderAllowed(email: string, allowed: boolean): $CancellablePromise<string[] | null> {
+    return $Call.ByID(2405027145, email, allowed);
+}
+
+/**
  * StarThread stars the newest message, or unstars every message.
  */
 export function StarThread(thread: model$0.ThreadRef, starred: boolean): $CancellablePromise<void> {

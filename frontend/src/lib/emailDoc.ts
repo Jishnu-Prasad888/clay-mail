@@ -353,6 +353,8 @@ export type EmailDoc = {
   live: boolean;
   /** The message references images on the web that were not loaded. */
   blockedImages: boolean;
+  /** The mail has scripts, and they were removed. */
+  blockedScripts: boolean;
   /** Quoted history was trimmed off the end. */
   trimmed: boolean;
 };
@@ -562,8 +564,10 @@ export function buildEmailDoc(
   let body = '<body>';
   let root = '<html>';
   let live = false;
+  let blockedScripts = false;
   if (bodyHtml?.trim()) {
     const doc = new DOMParser().parseFromString(bodyHtml, 'text/html');
+    blockedScripts = !scripts && hasScripts(doc);
     doc
       .querySelectorAll(
         `${scripts ? '' : 'script,'}meta,base,link[rel="import"]`,
@@ -598,6 +602,16 @@ export function buildEmailDoc(
         if (/^https?:/i.test(src) || /url\(\s*['"]?https?:/i.test(style))
           blockedImages = true;
       });
+    if (
+      Array.from(doc.querySelectorAll('style')).some((n) =>
+        /url\(\s*['"]?(?:https?:)?\/\//i.test(n.textContent),
+      ) ||
+      Array.from(doc.querySelectorAll('img[srcset], source[srcset]')).some(
+        (n) =>
+          /(?:^|[\s,])(?:https?:)?\/\//i.test(n.getAttribute('srcset') ?? ''),
+      )
+    )
+      blockedImages = true;
     // Mail is drawn on white, like Gmail does. Its own dark-mode rules would
     // follow the system theme and turn its text light on that white page.
     doc.querySelectorAll('style').forEach((style) => {
@@ -675,6 +689,7 @@ ${head}</head>${body}${content}
     token,
     live,
     blockedImages: blockedImages && !options.showImages,
+    blockedScripts,
     trimmed,
   };
 }

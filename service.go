@@ -96,7 +96,12 @@ func (s *MailService) Bootstrap() (model.AppSnapshot, error) {
 	if err != nil {
 		return model.AppSnapshot{}, userError(err)
 	}
+	senders, err := s.store.AllowedSenders()
+	if err != nil {
+		return model.AppSnapshot{}, userError(err)
+	}
 	return model.AppSnapshot{
+		AllowedSenders:     senders,
 		Accounts:           accounts,
 		Labels:             labels,
 		Preferences:        prefs,
@@ -227,21 +232,26 @@ func (s *MailService) GetThread(ctx context.Context, accountID, threadID string)
 		return model.Thread{}, userError(err)
 	}
 	problem := ""
-	missing := len(msgs) == 0
+	missing, unchecked := len(msgs) == 0, false
 	for _, m := range msgs {
-		if !m.BodyLoaded {
-			missing = true
-		}
+		missing = missing || !m.BodyLoaded
+		unchecked = unchecked || m.SenderCheck == ""
 	}
-	if missing {
-		fctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if missing || unchecked {
+		wait := 30 * time.Second
+		if !missing { // it can be read already; don't hold it up for the check
+			wait = 4 * time.Second
+		}
+		fctx, cancel := context.WithTimeout(ctx, wait)
 		ferr := s.engine.FetchThread(fctx, accountID, threadID)
 		cancel()
 		if ferr != nil && len(msgs) == 0 {
 			return model.Thread{}, userError(ferr)
 		}
 		if ferr != nil {
-			problem = userError(ferr).Error()
+			if missing {
+				problem = userError(ferr).Error()
+			}
 		} else {
 			if msgs, err = s.store.ThreadMessages(accountID, threadID, true); err != nil {
 				return model.Thread{}, userError(err)
@@ -1146,6 +1156,16 @@ func (s *MailService) ImportOAuthClientFile(contents string) (model.OAuthConfigu
 		return model.OAuthConfiguration{}, errors.New("That file doesn't contain a Desktop app OAuth client.")
 	}
 	return s.UpdateGoogleOAuthConfiguration(file.Installed.ClientID, file.Installed.ClientSecret)
+}
+
+// SetSenderAllowed remembers whether a sender's mail may load images from the
+// web and run its scripts. It returns the new list.
+func (s *MailService) SetSenderAllowed(email string, allowed bool) ([]string, error) {
+	if err := s.store.AllowSender(email, allowed); err != nil {
+		return nil, userError(err)
+	}
+	list, err := s.store.AllowedSenders()
+	return list, userError(err)
 }
 
 // ---- Mail cache -------------------------------------------------------------

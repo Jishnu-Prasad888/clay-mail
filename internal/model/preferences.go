@@ -9,7 +9,7 @@ import (
 
 // PreferencesVersion is bumped when a default changes for existing installs;
 // see Migrate.
-const PreferencesVersion = 2
+const PreferencesVersion = 3
 
 type Preferences struct {
 	Version        int    `json:"version"`
@@ -55,8 +55,6 @@ func DefaultPreferences() Preferences {
 		NotifyQueue:          true,
 		SyncIntervalMinutes:  1,
 		UndoSendSeconds:      10,
-		LoadRemoteImages:     true,
-		RunMailScripts:       true,
 		MarkReadOnOpen:       true,
 		KeyboardShortcuts:    true,
 		Signatures:           map[string]string{},
@@ -64,13 +62,13 @@ func DefaultPreferences() Preferences {
 	}
 }
 
-// Migrate brings preferences saved by an older version up to date. Version 2
-// shows images and runs scripts in mail by default; earlier versions only had
-// images, off by default.
+// Migrate brings preferences saved by an older version up to date. Version 3
+// asks before images load and scripts run, and remembers the answer for each
+// sender; version 2 allowed both for everybody.
 func (p *Preferences) Migrate() {
-	if p.Version < 2 {
-		p.LoadRemoteImages = true
-		p.RunMailScripts = true
+	if p.Version < 3 {
+		p.LoadRemoteImages = false
+		p.RunMailScripts = false
 	}
 	p.Version = PreferencesVersion
 }

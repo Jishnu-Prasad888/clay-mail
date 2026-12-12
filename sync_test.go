@@ -343,6 +343,39 @@ func TestThreadSaysWhyItIsIncomplete(t *testing.T) {
 	}
 }
 
+// Mail stored before senders were checked is fetched once more when opened, and
+// still shows when that isn't possible.
+func TestStoredMailGetsItsSenderChecked(t *testing.T) {
+	b := &mailbox{fail: map[string]int{"GET threads/t-m1": 500}}
+	s, g, _ := sendService(t)
+	g.before = func(path string) (*http.Response, error) {
+		if path == "GET threads/t-m1" && b.fail[path] == 0 {
+			b.calls = append(b.calls, path)
+			return answer(200, `{"messages":[{"id":"m1","threadId":"t-m1","labelIds":["INBOX"],"internalDate":"1767268800000","payload":{"mimeType":"text/plain","body":{"data":"SGk"},"headers":[
+				{"name":"From","value":"ana@example.com"},{"name":"Authentication-Results","value":"mx.google.com; dmarc=pass header.from=example.com"}]}}]}`), nil
+		}
+		return b.handle(path)
+	}
+	ref := cached(t, s, "m1", "INBOX")
+	if err := s.store.SaveBody("a1", "m1", "", "Hi", nil); err != nil {
+		t.Fatal(err)
+	}
+	thread, err := s.GetThread(t.Context(), ref.AccountID, ref.ThreadID)
+	if err != nil || thread.Error != "" || thread.Messages[0].BodyText != "Hi" || thread.Messages[0].SenderCheck != "" {
+		t.Fatalf("%+v %v", thread, err)
+	}
+	b.fail, b.calls = nil, nil
+	for range 2 {
+		thread, err = s.GetThread(t.Context(), ref.AccountID, ref.ThreadID)
+		if err != nil || thread.Messages[0].SenderCheck != "pass" {
+			t.Fatalf("%+v %v", thread, err)
+		}
+	}
+	if len(b.calls) != 1 {
+		t.Fatalf("fetched %v", b.calls)
+	}
+}
+
 func TestOpenPathStaysInDownloads(t *testing.T) {
 	t.Setenv("XDG_DOWNLOAD_DIR", filepath.Join(t.TempDir(), "Downloads"))
 	s := &MailService{}

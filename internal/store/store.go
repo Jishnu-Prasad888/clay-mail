@@ -283,6 +283,41 @@ func (s *Store) SetPreferences(p model.Preferences) error {
 	return err
 }
 
+// ---- Allowed senders --------------------------------------------------------
+
+// AllowedSenders lists the addresses whose mail may load images and run
+// scripts, in lower case.
+func (s *Store) AllowedSenders() ([]string, error) {
+	rows, err := s.db.Query("SELECT email FROM allowed_senders ORDER BY email")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return nil, err
+		}
+		out = append(out, email)
+	}
+	return out, rows.Err()
+}
+
+// AllowSender adds an address to the allowed senders, or takes it off.
+func (s *Store) AllowSender(email string, allowed bool) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if at := strings.LastIndex(email, "@"); at < 1 || at == len(email)-1 {
+		return model.Invalid("%q isn't an email address", email)
+	}
+	if !allowed {
+		_, err := s.db.Exec("DELETE FROM allowed_senders WHERE email=?", email)
+		return err
+	}
+	_, err := s.db.Exec("INSERT INTO allowed_senders(email,added_at) VALUES(?,?) ON CONFLICT(email) DO NOTHING", email, now())
+	return err
+}
+
 // ---- Labels -----------------------------------------------------------------
 
 // ReplaceLabels stores an account's label list, keeping known counts.

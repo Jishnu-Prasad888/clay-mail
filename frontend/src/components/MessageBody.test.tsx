@@ -196,4 +196,62 @@ describe('MessageBody', () => {
     expect(frame().getAttribute('srcdoc')).not.toContain('go()');
     vi.useRealTimers();
   });
+
+  it('asks first, and counts an allowed sender only when confirmed', () => {
+    const onAllow = vi.fn();
+    const view = (confirmed: boolean, allowed: boolean, spam = false) => (
+      <MessageBody
+        html="<p>Hi</p><img src='https://t.example/p.gif'><script>go()</script>"
+        allowImages={false}
+        spam={spam}
+        sender={{ email: 'news@x.example', confirmed, allowed, onAllow }}
+        dark={false}
+        onLink={() => undefined}
+      />
+    );
+    const runs = () =>
+      screen
+        .getByTitle('Message content')
+        .getAttribute('srcdoc')
+        ?.includes('go()');
+    const { rerender } = render(view(true, false));
+    expect(runs()).toBe(false);
+    expect(
+      screen.getByText(/Images from the web and scripts are off/),
+    ).toBeInTheDocument();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Allow for this sender' }),
+    );
+    expect(onAllow).toHaveBeenCalledOnce();
+    rerender(view(true, true));
+    expect(runs()).toBe(true);
+    expect(screen.queryByText(/are off/)).toBeNull();
+    // The same address on a mail Gmail couldn't confirm.
+    rerender(view(false, true));
+    expect(runs()).toBe(false);
+    expect(screen.getByText(/You allowed news@x.example, but/)).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: 'Allow for this sender' }),
+    ).toBeNull();
+    rerender(view(true, true, true));
+    expect(runs()).toBe(false);
+    rerender(view(false, false));
+    fireEvent.click(screen.getByRole('button', { name: 'Allow once' }));
+    expect(runs()).toBe(true);
+  });
+
+  it('never offers scripts where no sender is known', () => {
+    render(
+      <MessageBody
+        html="<img src='https://t.example/p.gif'><script>go()</script>"
+        allowImages={false}
+        dark={false}
+        onLink={() => undefined}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Show images' }));
+    expect(
+      screen.getByTitle('Message content').getAttribute('srcdoc'),
+    ).not.toContain('go()');
+  });
 });

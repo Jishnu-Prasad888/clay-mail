@@ -41,6 +41,8 @@ type SettingsPageProps = {
   oauthConfiguration: OAuthConfiguration;
   version: string;
   onUpdate: (patch: Partial<Preferences>) => void;
+  allowedSenders: readonly string[];
+  onAllowSender: (email: string, allowed: boolean) => void;
   onConfigured: (configuration: OAuthConfiguration) => void;
   onAddAccount: () => void;
   onReconnect: (account: Account) => void;
@@ -283,6 +285,8 @@ export function SettingsPage({
   oauthConfiguration,
   version,
   onUpdate,
+  allowedSenders,
+  onAllowSender,
   onConfigured,
   onAddAccount,
   onReconnect,
@@ -484,17 +488,42 @@ export function SettingsPage({
             onChange={(markReadOnOpen) => onUpdate({ markReadOnOpen })}
           />
           <Toggle
-            label="Show images from the web"
-            description="Images can tell senders when you opened their mail. Never in Spam. Off: ask before loading them."
+            label="Always show images from the web"
+            description="Images can tell senders when you opened their mail. Off: ask, for one mail or for the sender. Never in Spam."
             checked={preferences.loadRemoteImages}
             onChange={(loadRemoteImages) => onUpdate({ loadRemoteImages })}
           />
           <Toggle
-            label="Run scripts in mail"
-            description="Scripts run walled off from the app and your accounts, but can contact the web. Never in Spam. Off: they are removed."
+            label="Always run scripts in mail"
+            description="Scripts run walled off from the app and your accounts, but can contact the web. Off: ask, for one mail or for the sender. Never in Spam."
             checked={preferences.runMailScripts}
             onChange={(runMailScripts) => onUpdate({ runMailScripts })}
           />
+          <div className="allowed-senders">
+            <h3>Allowed senders</h3>
+            <p>
+              {allowedSenders.length
+                ? 'Images and scripts are on in their mail, as long as Gmail confirms it’s really from them.'
+                : 'None yet. Choose “Allow for this sender” in a mail to add one.'}
+            </p>
+            {allowedSenders.length > 0 && (
+              <ul>
+                {allowedSenders.map((email) => (
+                  <li key={email}>
+                    <span>{email}</span>
+                    <button
+                      type="button"
+                      className="text-button"
+                      aria-label={`Remove ${email}`}
+                      onClick={() => onAllowSender(email, false)}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
           <Toggle
             label="Keyboard shortcuts"
             description="Press ? to see them all"

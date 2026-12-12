@@ -269,3 +269,49 @@ describe('keyboard', () => {
     expect(sent()).toBeInTheDocument();
   });
 });
+
+it('remembers an allowed sender until it is removed in settings', async () => {
+  window.history.replaceState(null, '', '/?demo');
+  const { App } = await import('./App');
+  const { ipc } = await import('./lib/ipc');
+  const { accountId, threadId } = (
+    await ipc.listThreads({
+      accountId: '',
+      labelId: 'INBOX',
+      offset: 0,
+      limit: 50,
+    })
+  ).threads.find((t) => t.subject === 'Dinner Saturday?') ?? {
+    accountId: '',
+    threadId: '',
+  };
+  const thread = await ipc.getThread(accountId, threadId);
+  vi.spyOn(ipc, 'getThread').mockResolvedValue({
+    ...thread,
+    messages: thread.messages.map((m) => ({
+      ...m,
+      bodyHtml: '<p>Hi</p><script>go()</script>',
+    })),
+  });
+  const { unmount } = render(<App />);
+  const open = async () => {
+    fireEvent.click((await screen.findAllByText('Dinner Saturday?'))[0]);
+    return screen.findByTitle('Message content');
+  };
+  expect((await open()).getAttribute('srcdoc')).not.toContain('go()');
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Allow for this sender' }),
+  );
+  await waitFor(() => {
+    expect(
+      screen.getByTitle('Message content').getAttribute('srcdoc'),
+    ).toContain('go()');
+  });
+  unmount();
+  render(<App />);
+  expect((await open()).getAttribute('srcdoc')).toContain('go()');
+  fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  fireEvent.click(await screen.findByRole('button', { name: /^Remove maya/ }));
+  expect(await screen.findByText(/None yet/)).toBeInTheDocument();
+  expect((await ipc.bootstrap()).allowedSenders).toEqual([]);
+});

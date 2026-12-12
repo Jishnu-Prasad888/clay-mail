@@ -104,6 +104,8 @@ export function createWailsClient(): IpcClient {
     installCli: () => as<CLIInfo>(Service.InstallCLI()),
     cacheSize: () => as<number>(Service.CacheSize()),
     clearCache: () => done(Service.ClearCache()),
+    setSenderAllowed: (email, allowed) =>
+      as<readonly string[]>(Service.SetSenderAllowed(email, allowed)),
     openUrl: (url) => done(Service.OpenURL(url)),
     launchLink: () => as<string>(Service.LaunchLink()),
     appVersion: () => as<string>(Service.AppVersion()),
