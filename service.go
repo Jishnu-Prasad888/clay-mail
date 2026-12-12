@@ -426,7 +426,7 @@ func (s *MailService) Undo(token int64) error {
 			if _, ok, err := s.store.CancelMutation(id); err != nil {
 				return userError(err)
 			} else if !ok {
-				return errors.New("Too late, the message was already sent")
+				return errors.New("Too late, the message is already on its way")
 			}
 		}
 		if e.queueID != "" {
@@ -505,6 +505,12 @@ func (s *MailService) outgoing(in model.ComposeInput) (gmail.Outgoing, model.Acc
 	return out, acc, nil
 }
 
+// reconnectFirst refuses mail while the account can't send, so the message
+// stays in front of the user.
+func reconnectFirst(acc model.Account) error {
+	return model.Invalid("Google access for %s has expired. Reconnect the account, then send again.", acc.Email)
+}
+
 // Send queues a message. It goes out once the undo delay has passed; Undo
 // with the returned token cancels it.
 func (s *MailService) Send(in model.ComposeInput) (int64, error) {
@@ -514,6 +520,9 @@ func (s *MailService) Send(in model.ComposeInput) (int64, error) {
 	out, acc, err := s.outgoing(in)
 	if err != nil {
 		return 0, userError(err)
+	}
+	if acc.NeedsReauth {
+		return 0, userError(reconnectFirst(acc))
 	}
 	raw, err := gmail.Build(out)
 	if err != nil {
@@ -630,6 +639,9 @@ func (s *MailService) ApproveQueueItem(id string) (int64, error) {
 	acc, err := s.store.Account(item.AccountID)
 	if err != nil {
 		return fail(model.Invalid("The account %s is no longer signed in", item.FromEmail))
+	}
+	if acc.NeedsReauth {
+		return fail(reconnectFirst(acc))
 	}
 	out, err := agentq.Outgoing(item, acc)
 	if err != nil {
@@ -799,6 +811,7 @@ func (s *MailService) StartGoogleAuth(ctx context.Context, loginHint string) (mo
 	if err := s.store.UpsertAccount(account); err != nil {
 		return model.Account{}, userError(err)
 	}
+	s.engine.FlushSoon(300 * time.Millisecond) // what waited for the reconnect
 	s.changed("accounts")
 	progress(model.AuthProgress{Stage: "syncing", Email: account.Email})
 	go func() {

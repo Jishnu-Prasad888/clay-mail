@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/Jishnu-Prasad888/my-mail/internal/gmail"
 	"github.com/Jishnu-Prasad888/my-mail/internal/google"
 	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
 	"github.com/Jishnu-Prasad888/my-mail/internal/store"
 )
 
@@ -95,6 +97,7 @@ func (e *Engine) Run(ctx context.Context, interval func() time.Duration) {
 		}
 		flushTimer.Reset(d)
 	}
+	_ = e.store.ReleaseMutations()
 	if at, ok := e.store.NextMutationAt(); ok {
 		armFlush(max(time.Until(at), 500*time.Millisecond))
 	}
@@ -816,7 +819,19 @@ func (e *Engine) SaveDraft(ctx context.Context, accountID, draftID, threadID str
 	var resp model.JSON
 	var err error
 	if draftID == "" {
-		resp, err = e.client.Do(ctx, accountID, http.MethodPost, google.URL(google.GmailAPI, nil, "drafts"), model.JSON{"message": msg}, "")
+		// The client doesn't repeat a POST Google may have processed. Here a
+		// second copy of a draft is better than losing the text.
+		for try := 1; ; try++ {
+			resp, err = e.client.Do(ctx, accountID, http.MethodPost, google.URL(google.GmailAPI, nil, "drafts"), model.JSON{"message": msg}, "")
+			if api, ok := google.AsAPIError(err); !ok || !api.Transient() || api.Offline() || try == 3 {
+				break
+			}
+			select {
+			case <-time.After(time.Duration(try) * time.Second):
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
 	} else {
 		resp, err = e.client.Do(ctx, accountID, http.MethodPut, google.URL(google.GmailAPI, nil, "drafts", draftID), model.JSON{"id": draftID, "message": msg}, "")
 	}
@@ -840,6 +855,9 @@ func (e *Engine) DeleteDraft(ctx context.Context, accountID, draftID string) err
 
 // ---- Upload queue -------------------------------------------------------------
 
+// errUnsupported is a change this version can't upload.
+var errUnsupported = errors.New("unknown change")
+
 // Flush uploads due changes. It reports whether anything was uploaded.
 func (e *Engine) Flush(ctx context.Context) bool {
 	e.flushMu.Lock()
@@ -852,50 +870,124 @@ func (e *Engine) Flush(ctx context.Context) bool {
 		}
 		progressed := false
 		for _, m := range due {
+			if ctx.Err() != nil {
+				return did
+			}
+			if ok, err := e.store.ClaimMutation(m.ID); err != nil || !ok {
+				continue // undone since the list was read
+			}
 			err := e.apply(ctx, m)
 			if err == nil {
 				_ = e.store.MutationDone(m.ID)
 				did, progressed = true, true
 				continue
 			}
-			api, isAPI := google.AsAPIError(err)
-			transient := errors.Is(err, context.DeadlineExceeded) || (isAPI && (api.Transient() || api.Offline()))
-			if transient && m.Attempts < 50 {
+			if ctx.Err() != nil {
+				// Quitting. It goes out at the next launch.
+				_ = e.store.ReleaseMutation(m.ID)
+				return did
+			}
+			if api, ok := google.AsAPIError(err); ok && api.AuthRevoked() {
+				_ = e.store.ReleaseMutation(m.ID)
+				e.needsReauth(m)
+				continue
+			}
+			if keepTrying(m, err) {
 				backoff := time.Duration(min(1<<min(m.Attempts, 8), 300)) * time.Second
 				_ = e.store.MutationRetry(m.ID, errText(err), time.Now().Add(backoff))
 				continue
 			}
-			_ = e.store.MutationDone(m.ID)
 			progressed = true
-			e.failed(ctx, m, err)
+			if e.failed(ctx, m, err) {
+				_ = e.store.MutationDone(m.ID)
+			} else {
+				_ = e.store.MutationRetry(m.ID, errText(err), time.Now().Add(time.Hour))
+			}
 		}
-		if !progressed || ctx.Err() != nil {
+		if !progressed {
 			return did
 		}
 	}
 }
 
-func (e *Engine) failed(ctx context.Context, m store.Mutation, err error) {
+// keepTrying tells problems that pass (no network, Google's servers, a locked
+// keyring) from a refusal. Mail is kept for as long as it takes.
+func keepTrying(m store.Mutation, err error) bool {
+	if errors.Is(err, errUnsupported) {
+		return false
+	}
+	api, isAPI := google.AsAPIError(err)
+	if isAPI && !api.Transient() && !api.Offline() && api.Status != http.StatusUnauthorized {
+		return false
+	}
+	return m.Op == "send" || m.Attempts < 50 || (isAPI && api.Offline())
+}
+
+// needsReauth parks an account's changes until it is reconnected.
+func (e *Engine) needsReauth(m store.Mutation) {
+	_, _ = e.store.SetNeedsReauth(m.AccountID, true)
+	e.notifier.DataChanged([]string{"accounts"})
+	if m.Op == "send" {
+		e.notifier.SendFailed(model.Str(m.Payload, "subject"), "Google access has expired. It will be sent when you reconnect the account.")
+	}
+}
+
+// failed handles a change Google refused. It reports whether the change can be
+// forgotten: mail that couldn't be saved anywhere must stay in the queue.
+func (e *Engine) failed(ctx context.Context, m store.Mutation, err error) bool {
 	if m.Op != "send" {
 		e.notifier.Error("Couldn't update Gmail: " + errText(err))
 		e.SyncSoon() // put the server's state back
-		return
+		return true
 	}
 	subject := model.Str(m.Payload, "subject")
+	ready, _ := m.Payload["draftReady"].(bool)
 	if qid := model.Str(m.Payload, "queueId"); qid != "" {
 		msg := "Gmail refused to send it: " + errText(err)
-		_, _ = e.store.TransitionQueue(qid, store.QueueTransition{To: model.QueuePending, From: []string{model.QueueSending}, Error: &msg})
-		e.notifier.DataChanged([]string{"queue"})
-		e.notifier.SendFailed(subject, msg+" It's back in the approval queue.")
-		return
+		if _, terr := e.store.TransitionQueue(qid, store.QueueTransition{To: model.QueuePending, From: []string{model.QueueSending}, Error: &msg}); terr == nil {
+			if ready {
+				_ = e.DeleteDraft(ctx, m.AccountID, model.Str(m.Payload, "draftId"))
+			}
+			e.notifier.DataChanged([]string{"queue"})
+			e.notifier.SendFailed(subject, msg+" It's back in the approval queue.")
+			return true
+		}
 	}
-	// Keep the message: save it as a draft so nothing is lost.
-	raw, _ := base64.URLEncoding.DecodeString(model.Str(m.Payload, "raw"))
-	note := "It was saved to Drafts."
-	if _, derr := e.SaveDraft(ctx, m.AccountID, model.Str(m.Payload, "draftId"), model.Str(m.Payload, "threadId"), raw); derr != nil {
-		note = "It couldn't be saved as a draft either."
+	if ready {
+		e.SyncSoon()
+		e.notifier.SendFailed(subject, errText(err)+". It's saved in Drafts.")
+		return true
 	}
-	e.notifier.SendFailed(subject, errText(err)+". "+note)
+	// Gmail didn't take it as a draft either, so keep the message as a file.
+	path, ferr := e.saveUnsent(model.Str(m.Payload, "raw"))
+	if ferr != nil {
+		e.notifier.SendFailed(subject, errText(err)+". Clay Mail keeps it and will try again.")
+		return false
+	}
+	e.notifier.SendFailed(subject, errText(err)+". The message was saved to "+path)
+	return true
+}
+
+// saveUnsent writes a message to the Downloads folder, where any mail app can
+// open it.
+func (e *Engine) saveUnsent(raw string) (string, error) {
+	data, err := base64.URLEncoding.DecodeString(raw)
+	if err != nil {
+		return "", err
+	}
+	dir := paths.Downloads()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, "unsent-mail-*.eml")
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return "", err
+	}
+	return f.Name(), f.Close()
 }
 
 func chunks(ids []string, n int) [][]string {
@@ -939,7 +1031,7 @@ func (e *Engine) apply(ctx context.Context, m store.Mutation) error {
 	case "send":
 		return e.send(ctx, m)
 	default:
-		return fmt.Errorf("unknown change %q", m.Op)
+		return fmt.Errorf("%w %q", errUnsupported, m.Op)
 	}
 	return nil
 }
@@ -951,20 +1043,49 @@ func nonNil(v []string) []string {
 	return v
 }
 
+// send sends a message by way of a Gmail draft. Gmail removes a draft when it
+// sends it, so repeating the request after a lost answer finds nothing to send
+// instead of sending the message twice. The payload records each step, which
+// also makes that true across a crash.
 func (e *Engine) send(ctx context.Context, m store.Mutation) error {
-	body := model.JSON{"raw": model.Str(m.Payload, "raw")}
-	if t := model.Str(m.Payload, "threadId"); t != "" {
-		body["threadId"] = t
+	if ready, _ := m.Payload["draftReady"].(bool); !ready {
+		id, err := e.putDraft(ctx, m)
+		if err != nil {
+			return err
+		}
+		m.Payload["draftId"], m.Payload["draftReady"] = id, true
+		if err := e.store.SetMutationPayload(m.ID, m.Payload); err != nil {
+			return err
+		}
 	}
-	resp, err := e.client.Do(ctx, m.AccountID, http.MethodPost, google.URL(google.GmailAPI, nil, "messages", "send"), body, "")
+	tried, _ := m.Payload["sendTried"].(bool)
+	if !tried {
+		m.Payload["sendTried"] = true
+		if err := e.store.SetMutationPayload(m.ID, m.Payload); err != nil {
+			return err
+		}
+	}
+	resp, err := e.client.Do(ctx, m.AccountID, http.MethodPost, google.URL(google.GmailAPI, nil, "drafts", "send"), model.JSON{"id": model.Str(m.Payload, "draftId")}, "")
+	if api, ok := google.AsAPIError(err); ok && api.NotFound() {
+		if !tried {
+			// Deleted before it could be sent: start over with a new draft.
+			for _, k := range []string{"draftId", "draftReady", "sendTried"} {
+				delete(m.Payload, k)
+			}
+			if err := e.store.SetMutationPayload(m.ID, m.Payload); err != nil {
+				return err
+			}
+			return &google.APIError{Reason: "backendError", Message: "The draft disappeared before it was sent"}
+		}
+		err = nil // an earlier try went through
+	}
 	if err != nil {
 		return err
 	}
 	sentID := model.Str(resp, "id")
-	if d := model.Str(m.Payload, "draftId"); d != "" {
-		_ = e.DeleteDraft(ctx, m.AccountID, d)
+	if sentID != "" {
+		_, _ = e.fetchMetadata(ctx, m.AccountID, []string{sentID}, true)
 	}
-	_, _ = e.fetchMetadata(ctx, m.AccountID, []string{sentID}, true)
 	if qid := model.Str(m.Payload, "queueId"); qid != "" {
 		empty := ""
 		_, _ = e.store.TransitionQueue(qid, store.QueueTransition{To: model.QueueSent, From: []string{model.QueueSending}, SentID: &sentID, Error: &empty, Decided: true})
@@ -972,4 +1093,28 @@ func (e *Engine) send(ctx context.Context, m store.Mutation) error {
 	}
 	e.notifier.DataChanged([]string{"messages", "sent"})
 	return nil
+}
+
+// putDraft stores the final message as a draft, in place of the one it was
+// written in if there is one.
+func (e *Engine) putDraft(ctx context.Context, m store.Mutation) (string, error) {
+	msg := model.JSON{"raw": model.Str(m.Payload, "raw")}
+	if t := model.Str(m.Payload, "threadId"); t != "" {
+		msg["threadId"] = t
+	}
+	if id := model.Str(m.Payload, "draftId"); id != "" {
+		_, err := e.client.Do(ctx, m.AccountID, http.MethodPut, google.URL(google.GmailAPI, nil, "drafts", id), model.JSON{"id": id, "message": msg}, "")
+		if api, ok := google.AsAPIError(err); !ok || !api.NotFound() {
+			return id, err
+		}
+	}
+	resp, err := e.client.Do(ctx, m.AccountID, http.MethodPost, google.URL(google.GmailAPI, nil, "drafts"), model.JSON{"message": msg}, "")
+	if err != nil {
+		return "", err
+	}
+	id := model.Str(resp, "id")
+	if id == "" {
+		return "", errors.New("Gmail didn't return a draft id")
+	}
+	return id, nil
 }

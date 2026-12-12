@@ -43,6 +43,11 @@ func (e *APIError) Transient() bool {
 	return e.Status == http.StatusTooManyRequests || e.Status >= 500
 }
 
+// Refused reports a rate limit: Google turned the request away unprocessed.
+func (e *APIError) Refused() bool {
+	return e.Status == http.StatusTooManyRequests || e.Reason == "rateLimitExceeded" || e.Reason == "userRateLimitExceeded"
+}
+
 func (e *APIError) Gone() bool     { return e.Status == http.StatusGone }
 func (e *APIError) NotFound() bool { return e.Status == http.StatusNotFound }
 func (e *APIError) Conflict() bool {
@@ -177,7 +182,7 @@ func (c *Client) Do(ctx context.Context, accountID, method, rawURL string, body 
 			continue
 		}
 		lastErr = apiErr
-		if apiErr.Transient() && attempt < 3 {
+		if apiErr.Transient() && attempt < 3 && (idempotent || apiErr.Refused()) {
 			continue
 		}
 		return nil, apiErr
