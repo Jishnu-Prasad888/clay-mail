@@ -137,12 +137,20 @@
 
 /* ---- Sidebar ------------------------------------------------------------------ */
 .compose-button {
+  flex: none;
   padding-right: 24px;
 }
 .mail-nav {
   display: flex;
   flex-direction: column;
+  flex: 1;
+  min-height: 0;
   padding-right: 8px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.mail-nav > * {
+  flex-shrink: 0;
 }
 .mail-nav ul {
   margin: 0;
