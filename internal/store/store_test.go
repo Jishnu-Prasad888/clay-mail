@@ -211,25 +211,58 @@ func TestRemoveAccountDiscardsOpenDrafts(t *testing.T) {
 
 func TestPreferencesMigrateMailContentDefaults(t *testing.T) {
 	s := newStore(t)
-	// Saved before versioning, with images left at the old default.
-	if _, err := s.db.Exec(`INSERT INTO preferences(id,json) VALUES(1,'{"theme":"dark","loadRemoteImages":false}')`); err != nil {
+	// Version 2 allowed images and scripts for everybody.
+	if _, err := s.db.Exec(`INSERT INTO preferences(id,json) VALUES(1,'{"version":2,"theme":"dark","loadRemoteImages":true,"runMailScripts":true}')`); err != nil {
 		t.Fatal(err)
 	}
 	p, err := s.Preferences()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !p.LoadRemoteImages || !p.RunMailScripts || p.Theme != "dark" {
+	if p.LoadRemoteImages || p.RunMailScripts || p.Theme != "dark" {
 		t.Fatalf("old preferences not migrated: %+v", p)
 	}
 	// A choice made after the migration sticks.
-	p.LoadRemoteImages, p.RunMailScripts = false, false
+	p.LoadRemoteImages, p.RunMailScripts = true, true
 	if err := s.SetPreferences(p); err != nil {
 		t.Fatal(err)
 	}
 	p, _ = s.Preferences()
-	if p.LoadRemoteImages || p.RunMailScripts {
-		t.Fatalf("turning images and scripts off did not stick: %+v", p)
+	if !p.LoadRemoteImages || !p.RunMailScripts {
+		t.Fatalf("turning images and scripts on did not stick: %+v", p)
+	}
+}
+
+func TestAllowedSendersAreRemembered(t *testing.T) {
+	path := t.TempDir() + "/mail.sqlite3"
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, email := range []string{" News@Example.org", "news@example.org", "ana@example.org"} {
+		if err := s.AllowSender(email, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, bad := range []string{"", "news", "@example.org", "news@"} {
+		if s.AllowSender(bad, true) == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	if err := s.AllowSender("ANA@example.org", false); err != nil {
+		t.Fatal(err)
+	}
+	// Saving settings or removing every account leaves the list alone.
+	if err := s.SetPreferences(model.DefaultPreferences()); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if s, err = Open(path); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, err := s.AllowedSenders(); err != nil || len(got) != 1 || got[0] != "news@example.org" {
+		t.Fatalf("%v %v", got, err)
 	}
 }
 

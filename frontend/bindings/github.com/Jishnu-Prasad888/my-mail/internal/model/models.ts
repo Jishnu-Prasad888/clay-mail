@@ -27,6 +27,11 @@ export interface AppSnapshot {
     "oauthConfiguration": OAuthConfiguration;
     "syncState": SyncState;
     "queue": QueueCounts;
+
+    /**
+     * AllowedSenders may load images and run scripts in their mail.
+     */
+    "allowedSenders": string[] | null;
 }
 
 export interface Attachment {
@@ -149,6 +154,12 @@ export interface Message {
     "attachments": Attachment[] | null;
     "draftId"?: string;
     "listUnsubscribe"?: string;
+
+    /**
+     * SenderCheck is "pass" when Gmail confirmed the From address, "none" when
+     * it didn't, and empty for mail stored before this was recorded.
+     */
+    "senderCheck"?: string;
 }
 
 /**

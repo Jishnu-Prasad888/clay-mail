@@ -779,8 +779,15 @@ button.message-card__name,
   color: var(--text-2);
   font-size: 13px;
 }
+.images-bar {
+  flex-wrap: wrap;
+}
 .images-bar span {
-  flex: 1;
+  flex: 1 1 220px;
+}
+.images-bar small {
+  display: block;
+  font-size: 12px;
 }
 .quoted-toggle {
   display: grid;
@@ -1669,4 +1676,34 @@ button.attachment-chip:hover {
 
 .settings-add-account {
   margin-bottom: 20px;
+}
+
+.allowed-senders {
+  padding: 12px 0;
+}
+.allowed-senders h3 {
+  font-size: 14px;
+  font-weight: 500;
+}
+.allowed-senders p {
+  color: var(--text-2);
+  font-size: 13px;
+}
+.allowed-senders ul {
+  max-height: 240px;
+  margin: 8px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.allowed-senders li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+}
+.allowed-senders li span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }

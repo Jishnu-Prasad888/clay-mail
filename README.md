@@ -14,8 +14,8 @@ A fast desktop client for Gmail, built with [Wails v3](https://v3.wails.io) (Go)
   - Gmail search syntax. When Gmail can't be reached, the app searches the mail stored on this computer and says so.
   - Keyboard shortcuts in Gmail's style (press `?`).
 - **Reading**
-  - Mail renders in a sandboxed frame that can't reach the app. Its own scripts run there by default; you can turn them off in Settings.
-  - Remote images load by default. Turn that off in Settings to block them until you choose "Show images".
+  - Mail renders in a sandboxed frame that can't reach the app. Its own scripts run there only when you allow them.
+  - Images from the web and scripts are off until you choose "Allow once" or "Allow for this sender". An allowed sender is remembered, but only counts for mail Gmail confirms is really from them. Settings lists allowed senders, and can turn images or scripts on for everybody.
   - Mail in Spam never loads images or runs scripts, whatever the settings.
   - Embedded pages and videos show as links. Mailing lists have an Unsubscribe button.
   - Quoted history is trimmed. Attachments download to your Downloads folder.

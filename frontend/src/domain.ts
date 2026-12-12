@@ -88,6 +88,8 @@ export type Message = {
   attachments: readonly Attachment[];
   draftId?: string;
   listUnsubscribe?: string;
+  /** 'pass': Gmail confirmed that the mail comes from the From address. */
+  senderCheck?: string;
 };
 
 export type Thread = {
@@ -226,6 +228,8 @@ export type AppSnapshot = {
   oauthConfiguration: OAuthConfiguration;
   syncState: SyncState;
   queue: QueueCounts;
+  /** Addresses, in lower case, whose mail may load images and run scripts. */
+  allowedSenders: readonly string[];
 };
 
 export type AuthProgress = {
@@ -344,6 +348,11 @@ export type IpcClient = {
   installCli: () => Promise<CLIInfo>;
   cacheSize: () => Promise<number>;
   clearCache: () => Promise<void>;
+  /** Returns the new list of allowed senders. */
+  setSenderAllowed: (
+    email: string,
+    allowed: boolean,
+  ) => Promise<readonly string[]>;
   openUrl: (url: string) => Promise<void>;
   /** The mailto link the app was opened with, once. */
   launchLink: () => Promise<string>;

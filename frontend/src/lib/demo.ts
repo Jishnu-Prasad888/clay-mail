@@ -34,8 +34,8 @@ export const demoPreferences: Preferences = {
   notifyQueue: true,
   syncIntervalMinutes: 1,
   undoSendSeconds: 10,
-  loadRemoteImages: true,
-  runMailScripts: true,
+  loadRemoteImages: false,
+  runMailScripts: false,
   markReadOnOpen: true,
   keyboardShortcuts: true,
   defaultAccountId: '',
@@ -344,6 +344,7 @@ function seedMessages(): Stored[] {
       hasAttachments: Boolean(seed.attachments?.length),
       messageIdHeader: `<m-${String(index)}@demo>`,
       bodyHtml: seed.body,
+      senderCheck: seed.from.email.startsWith('win@') ? 'none' : 'pass',
       bodyText,
       bodyLoaded: true,
       attachments: (seed.attachments ?? []).map((a) => ({
@@ -493,6 +494,7 @@ function createStore(firstRun: boolean): DemoStore {
           },
       syncState: { status: 'idle', lastSyncedAt: new Date().toISOString() },
       queue: { pending: 0, rejected: 0 },
+      allowedSenders: [],
     },
     messages: firstRun ? [] : seedMessages(),
     queue: firstRun ? [] : seedQueue(),
@@ -1077,6 +1079,13 @@ export function createDemoClient(firstRun = false): IpcClient {
     }),
     cacheSize: async () => 48_300_000,
     clearCache: async () => undefined,
+    setSenderAllowed: async (email, allowed) => {
+      const list = new Set(store.snapshot.allowedSenders);
+      if (allowed) list.add(email.toLowerCase());
+      else list.delete(email.toLowerCase());
+      store.snapshot.allowedSenders = [...list].sort();
+      return store.snapshot.allowedSenders;
+    },
     launchLink: async () => '',
     openUrl: async (url) => {
       window.open(url, '_blank', 'noopener');

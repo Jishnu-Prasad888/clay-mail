@@ -1190,6 +1190,25 @@ export function App() {
     [fail],
   );
 
+  const allowSender = useCallback(
+    (email: string, allowed: boolean) => {
+      ipc.setSenderAllowed(email, allowed).then(
+        (allowedSenders) => {
+          setSnapshot((current) =>
+            current ? { ...current, allowedSenders } : current,
+          );
+          show(
+            allowed
+              ? `Images and scripts are allowed in mail from ${email}`
+              : `Images and scripts are off in mail from ${email}`,
+          );
+        },
+        (reason: unknown) => fail(reason, 'Could not save the choice.'),
+      );
+    },
+    [fail, show],
+  );
+
   const signIn = useSignIn((account) => {
     void refreshSnapshot();
     show(`${account.email} is connected`);
@@ -1652,6 +1671,8 @@ export function App() {
                 labels={labels}
                 allowImages={preferences.loadRemoteImages}
                 allowScripts={preferences.runMailScripts}
+                allowedSenders={snapshot.allowedSenders}
+                onAllowSender={allowSender}
                 dark={dark}
                 fullWidth={!splitPane}
                 onClose={closeThread}
@@ -1811,6 +1832,8 @@ export function App() {
               oauthConfiguration={snapshot.oauthConfiguration}
               version={version}
               onUpdate={updatePreferences}
+              allowedSenders={snapshot.allowedSenders}
+              onAllowSender={allowSender}
               onConfigured={(oauthConfiguration) =>
                 setSnapshot({ ...snapshot, oauthConfiguration })
               }

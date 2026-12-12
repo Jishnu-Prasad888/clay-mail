@@ -353,6 +353,8 @@ export type EmailDoc = {
   live: boolean;
   /** The message references images on the web that were not loaded. */
   blockedImages: boolean;
+  /** The mail has scripts, and they were removed. */
+  blockedScripts: boolean;
   /** Quoted history was trimmed off the end. */
   trimmed: boolean;
 };
@@ -562,8 +564,10 @@ export function buildEmailDoc(
   let body = '<body>';
   let root = '<html>';
   let live = false;
+  let blockedScripts = false;
   if (bodyHtml?.trim()) {
     const doc = new DOMParser().parseFromString(bodyHtml, 'text/html');
+    blockedScripts = !scripts && hasScripts(doc);
     doc
       .querySelectorAll(
         `${scripts ? '' : 'script,'}meta,base,link[rel="import"]`,
@@ -675,6 +679,7 @@ ${head}</head>${body}${content}
     token,
     live,
     blockedImages: blockedImages && !options.showImages,
+    blockedScripts,
     trimmed,
   };
 }

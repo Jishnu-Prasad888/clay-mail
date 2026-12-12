@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { ImageOff, MoreHorizontal, ShieldAlert } from 'lucide-react';
+import { MoreHorizontal, ShieldAlert, ShieldCheck } from 'lucide-react';
 import {
   buildEmailDoc,
   NOMINAL_HEIGHT,
@@ -25,6 +25,15 @@ type MessageBodyProps = {
   allowScripts?: boolean;
   /** Mail in Spam: no images or scripts, and no way to turn them on. */
   spam?: boolean;
+  /** Who sent the mail. Without one, its scripts can't be turned on. */
+  sender?: {
+    email: string;
+    /** Gmail confirmed that the mail really comes from this address. */
+    confirmed: boolean;
+    /** The user allowed this sender before. */
+    allowed: boolean;
+    onAllow: () => void;
+  };
   dark: boolean;
   /** Gets shortcut keys pressed inside the mail. */
   onKey?: (key: string, repeat: boolean) => void;
@@ -42,15 +51,23 @@ export function MessageBody({
   allowImages,
   allowScripts = false,
   spam = false,
+  sender,
   dark,
   onKey = forwardKey,
   onLink,
 }: MessageBodyProps) {
-  const [imagesShown, setImagesShown] = useState(false);
-  const showImages = !spam && (allowImages || imagesShown);
+  // Allowed for as long as this mail is open.
+  const [once, setOnce] = useState(false);
+  // Anyone can write an allowed sender's address on a mail, so being on the
+  // list only counts when Gmail confirmed it.
+  const trusted = sender?.allowed === true && sender.confirmed;
+  const showImages = !spam && (allowImages || once || trusted);
   // The mail's script replaced it with another page: show it again, without.
   const [left, setLeft] = useState(false);
-  const scripts = allowScripts && !spam && !left;
+  const scripts =
+    (allowScripts || trusted || (once && sender !== undefined)) &&
+    !spam &&
+    !left;
   const [showQuoted, setShowQuoted] = useState(false);
   const frame = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState<number>();
@@ -125,23 +142,51 @@ export function MessageBody({
     return () => window.removeEventListener('message', onMessage);
   }, [settle]);
 
+  // Scripts stay out of the notice when nothing here can turn them on.
+  const noScripts = doc.blockedScripts && sender !== undefined && !left;
+  const blocked =
+    doc.blockedImages && noScripts
+      ? 'Images from the web and scripts'
+      : doc.blockedImages
+        ? 'Images from the web'
+        : noScripts
+          ? 'Scripts'
+          : undefined;
+
   return (
     <div className="message-body" data-plain={!html?.trim()}>
-      {doc.blockedImages && (
+      {blocked && (
         <div className="images-bar">
-          <ImageOff size={16} />
+          <ShieldCheck size={16} />
           <span>
             {spam
-              ? 'Images are hidden in Spam. If this mail is safe, mark it as not spam.'
-              : 'Images from the web are hidden to protect your privacy.'}
+              ? `${blocked} are off in Spam. If this mail is safe, mark it as not spam.`
+              : `${blocked} are off in this mail.`}
+            {!spam && sender && !sender.confirmed && (
+              <small>
+                {sender.allowed
+                  ? `You allowed ${sender.email}, but Gmail couldn’t confirm this mail is really from them.`
+                  : 'Gmail couldn’t confirm who sent it, so this can’t be remembered.'}
+              </small>
+            )}
           </span>
           {!spam && (
             <button
               type="button"
               className="text-button"
-              onClick={() => setImagesShown(true)}
+              onClick={() => setOnce(true)}
             >
-              Show images
+              {sender ? 'Allow once' : 'Show images'}
+            </button>
+          )}
+          {!spam && sender?.confirmed && (
+            <button
+              type="button"
+              className="text-button"
+              title={`Always allow images and scripts in mail from ${sender.email}`}
+              onClick={sender.onAllow}
+            >
+              Allow for this sender
             </button>
           )}
         </div>

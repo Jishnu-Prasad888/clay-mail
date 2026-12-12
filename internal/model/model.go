@@ -131,6 +131,9 @@ type Message struct {
 	Attachments    []Attachment `json:"attachments"`
 	DraftID        string       `json:"draftId,omitempty"`
 	ListUnsub      string       `json:"listUnsubscribe,omitempty"`
+	// SenderCheck is "pass" when Gmail confirmed the From address, "none" when
+	// it didn't, and empty for mail stored before this was recorded.
+	SenderCheck string `json:"senderCheck,omitempty"`
 }
 
 type Thread struct {
@@ -331,6 +334,8 @@ type AppSnapshot struct {
 	OAuthConfiguration OAuthConfiguration `json:"oauthConfiguration"`
 	SyncState          SyncState          `json:"syncState"`
 	Queue              QueueCounts        `json:"queue"`
+	// AllowedSenders may load images and run scripts in their mail.
+	AllowedSenders []string `json:"allowedSenders"`
 }
 
 type AuthProgress struct {

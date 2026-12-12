@@ -18,7 +18,7 @@ import (
 )
 
 // MetadataHeaders are the headers fetched for list rows.
-var MetadataHeaders = []string{"From", "To", "Cc", "Bcc", "Reply-To", "Subject", "Date", "Message-ID", "References", "In-Reply-To", "List-Unsubscribe"}
+var MetadataHeaders = []string{"From", "To", "Cc", "Bcc", "Reply-To", "Subject", "Date", "Message-ID", "References", "In-Reply-To", "List-Unsubscribe", "Authentication-Results"}
 
 // Header returns the first header named name (case-insensitive).
 func Header(payload model.JSON, name string) string {
@@ -74,6 +74,7 @@ func Summary(accountID string, raw model.JSON) model.Message {
 	if len(from) > 0 {
 		m.From = from[0]
 	}
+	m.SenderCheck = checkSender(payload, labels, from)
 	return m
 }
 
