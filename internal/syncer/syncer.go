@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,10 @@ const (
 	workers      = 8
 	// Mail older than this when it arrives through history is not announced.
 	notifyWindow = 6 * time.Hour
+	// Content of older mail is dropped from the cache beyond this.
+	cacheLimit = 500 << 20
+	// How many label counts one refresh asks for.
+	countBatch = 60
 )
 
 // Notifier receives engine events.
@@ -39,7 +44,9 @@ type Notifier interface {
 	DataChanged(kinds []string)
 	Error(message string)
 	NewMail(account model.Account, messages []model.Message)
-	SendFailed(subject, message string)
+	// SendFailed reports mail that didn't go out. queueID is set for mail
+	// from the approval queue.
+	SendFailed(subject, message, queueID string)
 }
 
 type Engine struct {
@@ -54,11 +61,13 @@ type Engine struct {
 
 	countsMu   sync.Mutex
 	countsAt   map[string]time.Time
+	countsNext map[string]int // where the next batch of user labels starts
 	syncingAll sync.Mutex
+	trimmedAt  time.Time
 }
 
 func New(s *store.Store, c *google.Client, n Notifier) *Engine {
-	return &Engine{store: s, client: c, notifier: n, wake: make(chan struct{}, 1), flush: make(chan time.Duration, 8), countsAt: map[string]time.Time{}}
+	return &Engine{store: s, client: c, notifier: n, wake: make(chan struct{}, 1), flush: make(chan time.Duration, 8), countsAt: map[string]time.Time{}, countsNext: map[string]int{}}
 }
 
 func (e *Engine) lock(accountID string) *sync.Mutex {
@@ -82,57 +91,76 @@ func (e *Engine) FlushSoon(delay time.Duration) {
 	}
 }
 
-// Run syncs every interval() and uploads changes as they become due.
+// Run syncs every interval() and uploads changes as they become due. The two
+// don't wait for each other, so a long sync never holds up outgoing mail.
 func (e *Engine) Run(ctx context.Context, interval func() time.Duration) {
+	_ = e.store.ReleaseMutations()
+	if n, err := e.store.RecoverSending(); err == nil && n > 0 {
+		e.notifier.DataChanged([]string{"queue"})
+	}
+	go e.uploads(ctx)
 	timer := time.NewTimer(interval())
 	defer timer.Stop()
-	flushTimer := time.NewTimer(time.Hour)
-	defer flushTimer.Stop()
-	armFlush := func(d time.Duration) {
-		if !flushTimer.Stop() {
-			select {
-			case <-flushTimer.C:
-			default:
-			}
-		}
-		flushTimer.Reset(d)
-	}
-	_ = e.store.ReleaseMutations()
-	if at, ok := e.store.NextMutationAt(); ok {
-		armFlush(max(time.Until(at), 500*time.Millisecond))
-	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			e.SyncAll(ctx)
-			timer.Reset(interval())
 		case <-e.wake:
-			e.SyncAll(ctx)
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(interval())
+		}
+		e.SyncAll(ctx)
+		timer.Reset(interval())
+	}
+}
+
+// uploads sends changes when they are due.
+func (e *Engine) uploads(ctx context.Context) {
+	next := time.Now().Add(time.Hour)
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	arm := func(at time.Time) {
+		next = at
+		timer.Reset(max(time.Until(at), 0))
+	}
+	rearm := func() {
+		at, ok := e.store.NextMutationAt()
+		if soon := time.Now().Add(500 * time.Millisecond); !ok {
+			at = time.Now().Add(time.Hour)
+		} else if at.Before(soon) {
+			at = soon
+		}
+		arm(at)
+	}
+	rearm()
+	for {
+		select {
+		case <-ctx.Done():
+			return
 		case d := <-e.flush:
-			armFlush(d)
-		case <-flushTimer.C:
-			changed := e.Flush(ctx)
-			if at, ok := e.store.NextMutationAt(); ok {
-				armFlush(max(time.Until(at), 500*time.Millisecond))
+			// Something that can go earlier doesn't wait for the rest.
+			if at := time.Now().Add(d); at.Before(next) {
+				arm(at)
 			}
+		case <-timer.C:
+			changed := e.Flush(ctx)
+			rearm()
 			if changed {
 				// Pull the server's view of what was just uploaded.
-				go func() {
-					time.Sleep(1500 * time.Millisecond)
-					e.SyncSoon()
-				}()
+				time.AfterFunc(1500*time.Millisecond, e.SyncSoon)
 			}
 		}
 	}
+}
+
+// Drain uploads everything that is waiting before the app quits, including
+// mail still in its undo delay. It returns how many messages remain unsent.
+func (e *Engine) Drain(ctx context.Context) int {
+	if e.store.PendingMutations() == 0 {
+		return 0
+	}
+	e.store.ExpediteSends()
+	e.Flush(ctx)
+	return e.store.PendingSends()
 }
 
 type Summary struct {
@@ -147,7 +175,7 @@ func (e *Engine) SyncAll(ctx context.Context) Summary {
 	if err != nil {
 		return Summary{Errors: []string{err.Error()}}
 	}
-	e.Flush(ctx)
+	e.FlushSoon(0)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var sum Summary
@@ -165,6 +193,10 @@ func (e *Engine) SyncAll(ctx context.Context) Summary {
 	}
 	wg.Wait()
 	e.publishState()
+	if time.Since(e.trimmedAt) > time.Hour {
+		e.trimmedAt = time.Now()
+		_ = e.store.TrimBodies(cacheLimit)
+	}
 	return sum
 }
 
@@ -223,18 +255,16 @@ func (e *Engine) syncAccount(ctx context.Context, accountID string) error {
 	}
 	changed := false
 	if history == "" {
-		if err := e.fullSync(ctx, accountID); err != nil {
+		if err := e.fullSync(ctx, accountID, false); err != nil {
 			return err
 		}
 		changed = true
 	} else {
 		changed, err = e.incremental(ctx, accountID, history)
 		if api, ok := google.AsAPIError(err); ok && api.NotFound() {
-			// History this old is gone; start over.
-			if err := e.resetAccount(accountID); err != nil {
-				return err
-			}
-			if err := e.fullSync(ctx, accountID); err != nil {
+			// History this old is gone; start over. The cache stays in place
+			// until the new download is complete.
+			if err := e.fullSync(ctx, accountID, true); err != nil {
 				return err
 			}
 			changed = true
@@ -263,18 +293,6 @@ func (e *Engine) prefetch(ctx context.Context, accountID string) {
 			return
 		}
 	}
-}
-
-func (e *Engine) resetAccount(accountID string) error {
-	msgs, err := e.store.RecentMessages(accountID, store.AllMail, 1_000_000)
-	if err != nil {
-		return err
-	}
-	for _, m := range msgs {
-		_ = e.store.DeleteMessage(accountID, m.ID)
-	}
-	_ = e.store.ClearCursors(accountID)
-	return e.store.SetHistoryID(accountID, "")
 }
 
 // ---- Labels -----------------------------------------------------------------
@@ -307,13 +325,19 @@ func (e *Engine) syncLabels(ctx context.Context, accountID string) (bool, error)
 	if err := e.store.ReplaceLabels(accountID, labels); err != nil {
 		return false, err
 	}
-	count := 0
+	// Compare what is shown; counts are refreshed separately.
+	old := map[string]model.Label{}
 	for _, l := range before {
 		if l.AccountID == accountID {
-			count++
+			l.Unread, l.Total = 0, -1
+			old[l.ID] = l
 		}
 	}
-	return count != len(labels), nil
+	changed := len(old) != len(labels)
+	for _, l := range labels {
+		changed = changed || old[l.ID] != l
+	}
+	return changed, nil
 }
 
 func (e *Engine) countsStale(accountID string) bool {
@@ -322,25 +346,39 @@ func (e *Engine) countsStale(accountID string) bool {
 	return time.Since(e.countsAt[accountID]) > 5*time.Minute
 }
 
+// forgetCounts makes the next sync refresh the counts.
+func (e *Engine) forgetCounts(accountID string) {
+	e.countsMu.Lock()
+	defer e.countsMu.Unlock()
+	delete(e.countsAt, accountID)
+}
+
 // refreshCounts asks Gmail for unread/total counts of the labels shown in
-// the sidebar.
+// the sidebar. With many labels of the user's own, they take turns.
 func (e *Engine) refreshCounts(ctx context.Context, accountID string) {
 	labels, err := e.store.Labels()
 	if err != nil {
 		return
 	}
-	var ids []string
+	var ids, own []string
 	for _, l := range labels {
 		if l.AccountID != accountID {
 			continue
 		}
-		if l.Type == "user" || slices.Contains([]string{"INBOX", "DRAFT", "SPAM", "STARRED", "IMPORTANT", "SENT", "TRASH", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"}, l.ID) {
+		if l.Type == "user" {
+			own = append(own, l.ID)
+		} else if slices.Contains([]string{"INBOX", "DRAFT", "SPAM", "STARRED", "IMPORTANT", "SENT", "TRASH", "CATEGORY_SOCIAL", "CATEGORY_PROMOTIONS", "CATEGORY_UPDATES", "CATEGORY_FORUMS"}, l.ID) {
 			ids = append(ids, l.ID)
 		}
 	}
-	if len(ids) > 60 {
-		ids = ids[:60]
+	if room := countBatch - len(ids); len(own) > room {
+		e.countsMu.Lock()
+		at := e.countsNext[accountID] % len(own)
+		e.countsNext[accountID] = at + room
+		e.countsMu.Unlock()
+		own = append(own[at:], own[:at]...)[:room]
 	}
+	ids = append(ids, own...)
 	parallel(ctx, ids, func(id string) {
 		resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, nil, "labels", id))
 		if err != nil {
@@ -381,6 +419,9 @@ func (e *Engine) syncDrafts(ctx context.Context, accountID string) error {
 
 // ---- Full and incremental sync -----------------------------------------------
 
+// reHidden finds searches that mean mail in Spam or Trash too.
+var reHidden = regexp.MustCompile(`(?i)\b(in|label):(trash|spam|anywhere)\b`)
+
 type listing struct {
 	ids  []string
 	next string
@@ -398,7 +439,7 @@ func (e *Engine) list(ctx context.Context, accountID, labelID, query, pageToken 
 	if pageToken != "" {
 		q.Set("pageToken", pageToken)
 	}
-	if labelID == "TRASH" || labelID == "SPAM" {
+	if labelID == "TRASH" || labelID == "SPAM" || reHidden.MatchString(query) {
 		q.Set("includeSpamTrash", "true")
 	}
 	for len(out.ids) < limit {
@@ -420,7 +461,9 @@ func (e *Engine) list(ctx context.Context, accountID, labelID, query, pageToken 
 	return out, nil
 }
 
-func (e *Engine) fullSync(ctx context.Context, accountID string) error {
+// fullSync downloads recent mail. With replace set it also refreshes mail that
+// is cached already and, once all has arrived, drops what wasn't listed.
+func (e *Engine) fullSync(ctx context.Context, accountID string, replace bool) error {
 	profile, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, nil, "profile"))
 	if err != nil {
 		return err
@@ -428,6 +471,7 @@ func (e *Engine) fullSync(ctx context.Context, accountID string) error {
 	historyID := model.Str(profile, "historyId")
 	seen := map[string]bool{}
 	var ids []string
+	var cursors []store.Cursor
 	add := func(list []string) {
 		for _, id := range list {
 			if !seen[id] {
@@ -445,13 +489,19 @@ func (e *Engine) fullSync(ctx context.Context, accountID string) error {
 			return err
 		}
 		add(l.ids)
-		_ = e.store.SetCursor(accountID, spec.label, l.next, l.next == "")
+		cursors = append(cursors, store.Cursor{Label: spec.label, Token: l.next})
 	}
-	if _, err := e.fetchMetadata(ctx, accountID, ids, false); err != nil {
+	if _, err := e.fetchMetadata(ctx, accountID, ids, replace); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err // fetchMetadata stops early without an error
+	}
+	if err := e.store.FinishFullSync(accountID, ids, cursors, historyID, replace); err != nil {
 		return err
 	}
 	e.notifier.DataChanged([]string{"messages"})
-	return e.store.SetHistoryID(accountID, historyID)
+	return nil
 }
 
 // fetchMetadata downloads list-row data for ids not cached yet (or all ids
@@ -478,6 +528,9 @@ func (e *Engine) fetchMetadata(ctx context.Context, accountID string, ids []stri
 		defer mu.Unlock()
 		if err != nil {
 			if api, ok := google.AsAPIError(err); ok && api.NotFound() {
+				if refresh {
+					_ = e.store.DeleteMessage(accountID, id)
+				}
 				return
 			}
 			if firstErr == nil {
@@ -605,7 +658,7 @@ func (e *Engine) incremental(ctx context.Context, accountID, start string) (bool
 		if d.full != nil {
 			_ = e.store.SetMessageLabels(accountID, d.id, d.full)
 		} else {
-			_, _ = e.store.ModifyLabels(accountID, []string{d.id}, d.add, d.remove)
+			_ = e.store.ApplyServerChange(accountID, d.id, d.add, d.remove)
 		}
 	}
 	// A label change on mail older than the cache (for example a search
@@ -689,14 +742,15 @@ func (e *Engine) HasMore(accountID, labelID string) bool {
 	return !ok || !exhausted
 }
 
-// Search runs a Gmail search and caches the results.
-func (e *Engine) Search(ctx context.Context, accountID, query string, limit int) ([]model.ThreadRef, error) {
+// Search runs a Gmail search and caches the results. It reports whether Gmail
+// has more than limit messages.
+func (e *Engine) Search(ctx context.Context, accountID, query string, limit int) ([]model.ThreadRef, bool, error) {
 	l, err := e.list(ctx, accountID, "", query, "", limit)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if _, err := e.fetchMetadata(ctx, accountID, l.ids, false); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var refs []model.ThreadRef
 	seen := map[string]bool{}
@@ -708,7 +762,7 @@ func (e *Engine) Search(ctx context.Context, accountID, query string, limit int)
 		seen[m.ThreadID] = true
 		refs = append(refs, model.ThreadRef{AccountID: accountID, ThreadID: m.ThreadID})
 	}
-	return refs, nil
+	return refs, l.next != "", nil
 }
 
 // FetchThread downloads a conversation's full content into the cache.
@@ -728,50 +782,44 @@ func (e *Engine) FetchThread(ctx context.Context, accountID, threadID string) er
 		if err := e.store.UpsertMessage(summary, gmail.InternalDate(m)); err != nil {
 			return err
 		}
-		html := e.inlineImages(ctx, accountID, summary.ID, body)
-		if err := e.store.SaveBody(accountID, summary.ID, html, body.Text, append(body.Attachments, inlineList(body)...)); err != nil {
+		html, attachments := e.inlineImages(ctx, accountID, summary.ID, body)
+		if err := e.store.SaveBody(accountID, summary.ID, html, body.Text, attachments); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func inlineList(b gmail.Body) []model.Attachment {
-	var out []model.Attachment
-	for _, a := range b.Inline {
-		if a.Inline && strings.HasPrefix(a.MimeType, "image/") {
-			out = append(out, a)
-		}
-	}
-	return out
-}
-
 // inlineImages swaps cid: references for data URLs so the sandboxed view can
-// show embedded images without network access.
-func (e *Engine) inlineImages(ctx context.Context, accountID, messageID string, b gmail.Body) string {
-	html := b.HTML
-	if html == "" || !strings.Contains(strings.ToLower(html), "cid:") {
-		return html
-	}
-	for cid, att := range b.Inline {
-		if !strings.HasPrefix(att.MimeType, "image/") || att.Size > 3<<20 {
-			continue
+// show embedded images without network access. Images the HTML doesn't show,
+// because it doesn't mention them or they are too large, are listed with the
+// attachments.
+func (e *Engine) inlineImages(ctx context.Context, accountID, messageID string, b gmail.Body) (string, []model.Attachment) {
+	html, shown := gmail.ReplaceCIDs(b.HTML, b.Images, func(att model.Attachment) string {
+		if att.Size > 3<<20 {
+			return ""
 		}
-		data, ok := b.InlineData[cid]
+		data, ok := b.InlineData[att.ContentID]
 		if !ok && att.ID != "" && !strings.HasPrefix(att.ID, "part:") {
 			resp, err := e.client.Get(ctx, accountID, google.URL(google.GmailAPI, nil, "messages", messageID, "attachments", att.ID))
 			if err != nil {
-				continue
+				return ""
 			}
 			data = gmail.Decode(model.Str(resp, "data"))
 		}
 		if len(data) == 0 {
-			continue
+			return ""
 		}
-		uri := "data:" + att.MimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
-		html = strings.ReplaceAll(html, "cid:"+cid, uri)
+		return "data:" + att.MimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
+	})
+	list := b.Attachments
+	for _, a := range b.Images {
+		if a.Inline { // the others are listed already
+			a.Inline = shown[a.ContentID]
+			list = append(list, a)
+		}
 	}
-	return html
+	return html, list
 }
 
 // Attachment downloads an attachment's bytes.
@@ -838,17 +886,23 @@ func (e *Engine) SaveDraft(ctx context.Context, accountID, draftID, threadID str
 	if err != nil {
 		return "", err
 	}
-	if m := model.Obj(resp, "message"); m != nil {
-		_, _ = e.fetchMetadata(ctx, accountID, []string{model.Str(m, "id")}, true)
+	id := model.Str(resp, "id")
+	if msgID := model.Str(model.Obj(resp, "message"), "id"); msgID != "" {
+		// Gmail gave the draft a new message. Recording that here saves a sync.
+		if _, err := e.fetchMetadata(ctx, accountID, []string{msgID}, true); err == nil {
+			_ = e.store.ReplaceDraft(accountID, id, msgID)
+		}
 	}
-	e.SyncSoon()
-	return model.Str(resp, "id"), nil
+	return id, nil
 }
 
 func (e *Engine) DeleteDraft(ctx context.Context, accountID, draftID string) error {
 	_, err := e.client.Do(ctx, accountID, http.MethodDelete, google.URL(google.GmailAPI, nil, "drafts", draftID), nil, "")
 	if api, ok := google.AsAPIError(err); ok && api.NotFound() {
-		return nil
+		err = nil
+	}
+	if err == nil {
+		_ = e.store.ReplaceDraft(accountID, draftID, "")
 	}
 	return err
 }
@@ -863,6 +917,7 @@ func (e *Engine) Flush(ctx context.Context) bool {
 	e.flushMu.Lock()
 	defer e.flushMu.Unlock()
 	did := false
+	held := store.Blocker{} // what later changes to the same mail wait for
 	for {
 		due, err := e.store.DueMutations(50)
 		if err != nil || len(due) == 0 {
@@ -872,6 +927,10 @@ func (e *Engine) Flush(ctx context.Context) bool {
 		for _, m := range due {
 			if ctx.Err() != nil {
 				return did
+			}
+			if held.Blocked(m) {
+				held.Block(m)
+				continue
 			}
 			if ok, err := e.store.ClaimMutation(m.ID); err != nil || !ok {
 				continue // undone since the list was read
@@ -889,17 +948,22 @@ func (e *Engine) Flush(ctx context.Context) bool {
 			}
 			if api, ok := google.AsAPIError(err); ok && api.AuthRevoked() {
 				_ = e.store.ReleaseMutation(m.ID)
+				held.Block(m)
 				e.needsReauth(m)
 				continue
 			}
 			if keepTrying(m, err) {
 				backoff := time.Duration(min(1<<min(m.Attempts, 8), 300)) * time.Second
 				_ = e.store.MutationRetry(m.ID, errText(err), time.Now().Add(backoff))
+				held.Block(m)
 				continue
 			}
 			progressed = true
 			if e.failed(ctx, m, err) {
 				_ = e.store.MutationDone(m.ID)
+				if m.Op != "send" {
+					e.refetch(ctx, m)
+				}
 			} else {
 				_ = e.store.MutationRetry(m.ID, errText(err), time.Now().Add(time.Hour))
 			}
@@ -923,12 +987,23 @@ func keepTrying(m store.Mutation, err error) bool {
 	return m.Op == "send" || m.Attempts < 50 || (isAPI && api.Offline())
 }
 
+// refetch puts back the server's version of messages whose change it refused.
+// A sync wouldn't: it only brings what changed on the server.
+func (e *Engine) refetch(ctx context.Context, m store.Mutation) {
+	if _, err := e.fetchMetadata(ctx, m.AccountID, model.Strs(m.Payload, "ids"), true); err != nil {
+		return
+	}
+	e.forgetCounts(m.AccountID)
+	e.SyncSoon()
+	e.notifier.DataChanged([]string{"messages", "labels"})
+}
+
 // needsReauth parks an account's changes until it is reconnected.
 func (e *Engine) needsReauth(m store.Mutation) {
 	_, _ = e.store.SetNeedsReauth(m.AccountID, true)
 	e.notifier.DataChanged([]string{"accounts"})
 	if m.Op == "send" {
-		e.notifier.SendFailed(model.Str(m.Payload, "subject"), "Google access has expired. It will be sent when you reconnect the account.")
+		e.notifier.SendFailed(model.Str(m.Payload, "subject"), "Google access has expired. It will be sent when you reconnect the account.", model.Str(m.Payload, "queueId"))
 	}
 }
 
@@ -937,7 +1012,6 @@ func (e *Engine) needsReauth(m store.Mutation) {
 func (e *Engine) failed(ctx context.Context, m store.Mutation, err error) bool {
 	if m.Op != "send" {
 		e.notifier.Error("Couldn't update Gmail: " + errText(err))
-		e.SyncSoon() // put the server's state back
 		return true
 	}
 	subject := model.Str(m.Payload, "subject")
@@ -949,22 +1023,22 @@ func (e *Engine) failed(ctx context.Context, m store.Mutation, err error) bool {
 				_ = e.DeleteDraft(ctx, m.AccountID, model.Str(m.Payload, "draftId"))
 			}
 			e.notifier.DataChanged([]string{"queue"})
-			e.notifier.SendFailed(subject, msg+" It's back in the approval queue.")
+			e.notifier.SendFailed(subject, msg+" It's back in the approval queue.", qid)
 			return true
 		}
 	}
 	if ready {
 		e.SyncSoon()
-		e.notifier.SendFailed(subject, errText(err)+". It's saved in Drafts.")
+		e.notifier.SendFailed(subject, errText(err)+". It's saved in Drafts.", "")
 		return true
 	}
 	// Gmail didn't take it as a draft either, so keep the message as a file.
 	path, ferr := e.saveUnsent(model.Str(m.Payload, "raw"))
 	if ferr != nil {
-		e.notifier.SendFailed(subject, errText(err)+". Clay Mail keeps it and will try again.")
+		e.notifier.SendFailed(subject, errText(err)+". Clay Mail keeps it and will try again.", "")
 		return false
 	}
-	e.notifier.SendFailed(subject, errText(err)+". The message was saved to "+path)
+	e.notifier.SendFailed(subject, errText(err)+". The message was saved to "+path, "")
 	return true
 }
 
@@ -1082,6 +1156,7 @@ func (e *Engine) send(ctx context.Context, m store.Mutation) error {
 	if err != nil {
 		return err
 	}
+	_ = e.store.ReplaceDraft(m.AccountID, model.Str(m.Payload, "draftId"), "")
 	sentID := model.Str(resp, "id")
 	if sentID != "" {
 		_, _ = e.fetchMetadata(ctx, m.AccountID, []string{sentID}, true)

@@ -125,3 +125,50 @@ func TestTextToHTMLLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildHeadersAreSafe(t *testing.T) {
+	raw, err := Build(Outgoing{
+		From:       model.Address{Name: "José, at work", Email: "me@example.com"},
+		To:         []string{"Zoë <zoe@example.org>", `"Doe, Jane" <jane@example.org>`},
+		Subject:    "Hi\r\nBcc: spy@example.org",
+		InReplyTo:  "<a@x>\r\nCc: spy@example.org",
+		References: "<a@x> <b@x>\nX-Evil: 1",
+		Text:       "Hello",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _, _ := strings.Cut(string(raw), "\r\n\r\n")
+	for _, r := range head {
+		if r > 127 {
+			t.Fatalf("header isn't ASCII:\n%s", head)
+		}
+	}
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Header.Get("Bcc")+msg.Header.Get("Cc")+msg.Header.Get("X-Evil") != "" {
+		t.Fatalf("injected headers: %v", msg.Header)
+	}
+	to, err := msg.Header.AddressList("To")
+	if err != nil || len(to) != 2 || to[0].Name != "Zoë" || to[1].Name != "Doe, Jane" {
+		t.Fatalf("to: %v %v", to, err)
+	}
+	from, err := msg.Header.AddressList("From")
+	if err != nil || from[0].Name != "José, at work" {
+		t.Fatalf("from: %v %v", from, err)
+	}
+}
+
+func TestReplaceCIDs(t *testing.T) {
+	images := []model.Attachment{{ContentID: "image1"}, {ContentID: "image10"}, {ContentID: "a b@x"}, {ContentID: "unused"}}
+	got, used := ReplaceCIDs(`<img src="cid:image10"><img src='CID:image1'><i style="background:url(cid:a%20b@x)"><img src="cid:gone">`, images,
+		func(a model.Attachment) string { return "[" + a.ContentID + "]" })
+	if want := `<img src="[image10]"><img src='[image1]'><i style="background:url([a b@x])"><img src="cid:gone">`; got != want {
+		t.Fatalf("got %s", got)
+	}
+	if len(used) != 3 || used["unused"] {
+		t.Fatalf("used %v", used)
+	}
+}

@@ -15,6 +15,7 @@ import type {
   ThreadRef,
   ThreadSummary,
 } from '../domain';
+import { parseAddress } from './format';
 import { htmlToText } from './text';
 
 /** An in-memory backend for `?demo`, so the UI runs in a plain browser. */
@@ -645,20 +646,14 @@ export function createDemoClient(firstRun = false): IpcClient {
   const deliver = (input: ComposeInput, account: Account) => {
     const at = Date.now();
     const id = `m-${String(store.nextId++)}`;
-    const toAddr = (v: string): Address => {
-      const match = /^(.*)<(.+)>$/.exec(v.trim());
-      return match
-        ? { name: match[1].trim().replace(/^"|"$/g, ''), email: match[2] }
-        : { email: v.trim() };
-    };
     store.messages.push({
       id,
       accountId: account.id,
       threadId: input.threadId ?? `t-${id}`,
       from: { name: account.displayName, email: account.email },
-      to: input.to.map(toAddr),
-      cc: input.cc.map(toAddr),
-      bcc: input.bcc.map(toAddr),
+      to: input.to.map(parseAddress),
+      cc: input.cc.map(parseAddress),
+      bcc: input.bcc.map(parseAddress),
       replyTo: [],
       subject: input.subject,
       snippet: (input.text || htmlToText(input.html)).slice(0, 140),
@@ -707,7 +702,7 @@ export function createDemoClient(firstRun = false): IpcClient {
       };
     },
     loadOlder: async () => false,
-    search: async (accountId, query) => {
+    search: async (accountId, query, limit) => {
       const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
       const refs = new Map<string, ThreadRef>();
       for (const m of store.messages) {
@@ -728,11 +723,16 @@ export function createDemoClient(firstRun = false): IpcClient {
           });
         }
       }
-      return [...refs.values()]
+      const found = [...refs.values()]
         .map((ref) => summarize(store, ref, 'TRASH'))
         .filter((row) => row !== undefined)
         .sort((a, b) => b.at - a.at)
         .map((row) => row.summary);
+      return {
+        threads: found.slice(0, limit),
+        more: found.length > limit,
+        local: [],
+      };
     },
     getThread: async (accountId, threadId) => {
       const messages = store.messages
@@ -788,9 +788,15 @@ export function createDemoClient(firstRun = false): IpcClient {
     },
     trashThreads: async (threads) => modify(messagesOf(threads), ['TRASH'], []),
     untrashThreads: async (threads) =>
-      modify(messagesOf(threads, true), [], ['TRASH']),
-    deleteForever: async (threads) => {
-      const doomed = new Set(messagesOf(threads, true));
+      modify(messagesOf(threads, true), ['INBOX'], ['TRASH']),
+    deleteForever: async (threads, labelId) => {
+      const doomed = new Set(
+        messagesOf(threads, true).filter((m) =>
+          m.labelIds.some((l) =>
+            labelId ? l === labelId : l === 'TRASH' || l === 'SPAM',
+          ),
+        ),
+      );
       store.messages = store.messages.filter((m) => !doomed.has(m));
       changed('messages', 'labels');
     },
@@ -824,7 +830,45 @@ export function createDemoClient(firstRun = false): IpcClient {
       );
       return token;
     },
-    saveDraft: async (input) => input.draftId ?? `d-${String(store.nextId++)}`,
+    saveDraft: async (input) => {
+      const draftId = input.draftId ?? `d-${String(store.nextId++)}`;
+      const account = accounts.find((a) => a.id === input.accountId);
+      const old = store.messages.find((m) => m.draftId === draftId);
+      const id = `m-${String(store.nextId++)}`;
+      store.messages = store.messages.filter((m) => m !== old);
+      store.messages.push({
+        id,
+        accountId: input.accountId,
+        threadId: input.threadId ?? old?.threadId ?? `t-${id}`,
+        from: { name: account?.displayName, email: account?.email ?? '' },
+        to: input.to.map(parseAddress),
+        cc: input.cc.map(parseAddress),
+        bcc: input.bcc.map(parseAddress),
+        replyTo: [],
+        subject: input.subject,
+        snippet: input.text.slice(0, 140),
+        date: new Date().toISOString(),
+        labelIds: ['DRAFT'],
+        unread: false,
+        starred: false,
+        hasAttachments: input.attachments.length > 0,
+        bodyHtml: input.html,
+        bodyText: input.text,
+        bodyLoaded: true,
+        attachments: input.attachments.map((a, index) => ({
+          id: `${id}-a${String(index)}`,
+          partId: String(index),
+          filename: a.name,
+          mimeType: a.mimeType,
+          size: a.size ?? 0,
+          inline: false,
+        })),
+        draftId,
+        at: Date.now(),
+      });
+      changed('messages');
+      return draftId;
+    },
     discardDraft: async (_accountId, draftId) => {
       store.messages = store.messages.filter((m) => m.draftId !== draftId);
       changed('messages');
@@ -837,8 +881,11 @@ export function createDemoClient(firstRun = false): IpcClient {
         .filter((q) => statuses.length === 0 || statuses.includes(q.status))
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
         .map((q) => ({ ...q })),
-    approveQueueItem: async (id) => {
+    openQueueAttachment: async () => undefined,
+    approveQueueItem: async (id, revision) => {
       const item = queueItem(id);
+      if (item.revision !== revision)
+        throw new Error('This draft changed. Review it again.');
       if (item.status !== 'pending' && item.status !== 'rejected')
         throw new Error(`That message is ${item.status}`);
       const previous = item.status;
@@ -884,8 +931,10 @@ export function createDemoClient(firstRun = false): IpcClient {
         decidedAt: new Date().toISOString(),
       });
     },
-    updateQueueItem: async (id, input) => {
+    updateQueueItem: async (id, revision, input) => {
       const item = queueItem(id);
+      if (item.revision !== revision)
+        throw new Error('This draft changed. Review it again.');
       if (item.status !== 'pending' && item.status !== 'rejected')
         throw new Error(`That message is ${item.status}`);
       const account = accounts.find((a) => a.id === input.accountId);
@@ -1012,6 +1061,8 @@ export function createDemoClient(firstRun = false): IpcClient {
       installPath: '~/.local/bin/claymail',
       installed: false,
       onPath: false,
+      broken: false,
+      blocked: false,
       database: '~/.local/share/app.claymail.desktop/mail.sqlite3',
     }),
     installCli: async () => ({
@@ -1020,12 +1071,17 @@ export function createDemoClient(firstRun = false): IpcClient {
       installPath: '~/.local/bin/claymail',
       installed: true,
       onPath: true,
+      broken: false,
+      blocked: false,
       database: '~/.local/share/app.claymail.desktop/mail.sqlite3',
     }),
+    cacheSize: async () => 48_300_000,
+    clearCache: async () => undefined,
+    launchLink: async () => '',
     openUrl: async (url) => {
       window.open(url, '_blank', 'noopener');
     },
-    appVersion: async () => '1.0.0-demo',
+    appVersion: async () => 'demo',
     on: (name, handler) => {
       const set = store.listeners.get(name) ?? new Set();
       set.add(handler as (data: unknown) => void);

@@ -7,6 +7,8 @@ import (
 	"html"
 	"mime"
 	"net/mail"
+	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -80,15 +82,16 @@ type Body struct {
 	HTML        string
 	Text        string
 	Attachments []model.Attachment
-	// Inline maps a Content-ID to its part, for cid: images.
-	Inline map[string]model.Attachment
+	// Images are pictures meant to show within the HTML. Whether it really
+	// shows them is for the caller to find out.
+	Images []model.Attachment
 	// InlineData holds the bytes of small inline parts Gmail sent in-line.
 	InlineData map[string][]byte
 }
 
 // ParseBody walks a full-format payload.
 func ParseBody(raw model.JSON) Body {
-	b := Body{Attachments: []model.Attachment{}, Inline: map[string]model.Attachment{}, InlineData: map[string][]byte{}}
+	b := Body{Attachments: []model.Attachment{}, InlineData: map[string][]byte{}}
 	walk(model.Obj(raw, "payload"), &b, false)
 	return b
 }
@@ -131,7 +134,7 @@ func walk(part model.JSON, b *Body, inAlternative bool) {
 		MimeType:  mimeType,
 		Size:      model.Num(body, "size"),
 		ContentID: contentID,
-		Inline:    contentID != "" && !strings.HasPrefix(disposition, "attachment"),
+		Inline:    contentID != "" && strings.HasPrefix(mimeType, "image/") && !strings.HasPrefix(disposition, "attachment"),
 	}
 	if att.Filename == "" {
 		att.Filename = "attachment"
@@ -146,12 +149,51 @@ func walk(part model.JSON, b *Body, inAlternative bool) {
 			b.InlineData[contentID] = decode(model.Str(body, "data"))
 		}
 	}
-	if contentID != "" {
-		b.Inline[contentID] = att
+	if contentID != "" && strings.HasPrefix(mimeType, "image/") {
+		b.Images = append(b.Images, att)
 	}
-	if !att.Inline || !strings.HasPrefix(mimeType, "image/") {
+	if !att.Inline {
 		b.Attachments = append(b.Attachments, att)
 	}
+}
+
+// reCID finds references to embedded images; the id ends at a quote, bracket
+// or space.
+var reCID = regexp.MustCompile(`(?i)\bcid:([^"'\s<>()]+)`)
+
+func cidKey(ref string) string {
+	ref = html.UnescapeString(ref)
+	if v, err := url.PathUnescape(ref); err == nil {
+		ref = v
+	}
+	return strings.ToLower(strings.Trim(ref, "<>"))
+}
+
+// ReplaceCIDs swaps cid: references for what uri returns for their image. It
+// keeps references uri returns "" for, and lists the image ids it replaced.
+func ReplaceCIDs(body string, images []model.Attachment, uri func(model.Attachment) string) (string, map[string]bool) {
+	uris := map[string]string{}
+	used := map[string]bool{}
+	body = reCID.ReplaceAllStringFunc(body, func(m string) string {
+		key := cidKey(m[len("cid:"):])
+		v, seen := uris[key]
+		if !seen {
+			for _, a := range images {
+				if strings.ToLower(a.ContentID) == key {
+					if v = uri(a); v != "" {
+						used[a.ContentID] = true
+						break
+					}
+				}
+			}
+			uris[key] = v
+		}
+		if v == "" {
+			return m
+		}
+		return v
+	})
+	return body, used
 }
 
 func charsetOf(contentType string) string {

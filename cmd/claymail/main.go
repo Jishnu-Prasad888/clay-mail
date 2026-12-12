@@ -10,6 +10,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -19,9 +21,8 @@ import (
 	"github.com/Jishnu-Prasad888/my-mail/internal/model"
 	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
 	"github.com/Jishnu-Prasad888/my-mail/internal/store"
+	"github.com/Jishnu-Prasad888/my-mail/internal/version"
 )
-
-var version = "1.0.0"
 
 const (
 	exitError     = 1
@@ -152,7 +153,7 @@ func run(argv []string, stdin io.Reader, stdout io.Writer) error {
 		fmt.Fprint(stdout, guide)
 		return nil
 	case "version", "--version":
-		fmt.Fprintln(stdout, "claymail", version)
+		fmt.Fprintln(stdout, "claymail", version.String)
 		return nil
 	case "send":
 		return cmdSend(rest, stdin, stdout, false)
@@ -367,6 +368,9 @@ func cmdQueue(argv []string, stdin io.Reader, stdout io.Writer) error {
 		for k, v := range composeFlags {
 			spec[k] = v
 		}
+		delete(spec, "all")
+		delete(spec, "agent")
+		spec["clear-cc"], spec["clear-bcc"], spec["clear-attach"], spec["remove-attach"] = boolFlag, boolFlag, boolFlag, listFlag
 		a, err := parse(rest, spec)
 		if err != nil {
 			return err
@@ -374,7 +378,8 @@ func cmdQueue(argv []string, stdin io.Reader, stdout io.Writer) error {
 		if len(a.pos) != 1 {
 			return usageError{"queue revise needs an ID"}
 		}
-		req := agentq.Request{From: a.strs["from"], To: a.lists["to"], Cc: a.lists["cc"], Bcc: a.lists["bcc"], Subject: a.strs["subject"], Attach: absAll(a.lists["attach"])}
+		req := agentq.Request{From: a.strs["from"], To: a.lists["to"], Cc: a.lists["cc"], Bcc: a.lists["bcc"], Subject: a.strs["subject"], Attach: absAll(a.lists["attach"]),
+			ClearCc: a.bools["clear-cc"], ClearBcc: a.bools["clear-bcc"], ClearAttach: a.bools["clear-attach"], RemoveAttach: a.lists["remove-attach"]}
 		if req.Text, req.HTML, err = readBody(a, stdin, false); err != nil {
 			return err
 		}
@@ -586,6 +591,62 @@ func printRows(stdout io.Writer, rows []listRow) error {
 	return w.Flush()
 }
 
+// readLimit is --limit, or 20 without it.
+func readLimit(a args) (int, error) {
+	v, ok := a.strs["limit"]
+	if !ok {
+		return 20, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return 0, usageError{"--limit takes a number above 0"}
+	}
+	return n, nil
+}
+
+type labelView struct{ accountID, labelID string }
+
+// findLabel looks a label up by id, then by name in any case. A name can stand
+// for a different label in each account.
+func findLabel(st *store.Store, accountID, label string) ([]labelView, error) {
+	if label == "" {
+		label = "INBOX"
+	}
+	if strings.EqualFold(label, store.AllMail) {
+		return []labelView{{accountID, store.AllMail}}, nil
+	}
+	labels, err := st.Labels()
+	if err != nil {
+		return nil, err
+	}
+	var ids, names []labelView
+	var known []string
+	for _, l := range labels {
+		if accountID != "" && l.AccountID != accountID {
+			continue
+		}
+		v := labelView{l.AccountID, l.ID}
+		if l.ID == label {
+			ids = append(ids, v)
+		} else if strings.EqualFold(l.Name, label) || strings.EqualFold(l.ID, label) {
+			names = append(names, v)
+		}
+		if !slices.Contains(known, l.Name) {
+			known = append(known, l.Name)
+		}
+	}
+	if len(ids) > 0 {
+		return ids, nil
+	}
+	if len(names) > 0 {
+		return names, nil
+	}
+	if len(labels) == 0 {
+		return []labelView{{accountID, strings.ToUpper(label)}}, nil // not synced yet
+	}
+	return nil, fmt.Errorf("there's no label %q; there are: %s", label, strings.Join(known, ", "))
+}
+
 func cmdList(argv []string, stdout io.Writer) error {
 	a, err := parse(argv, map[string]flagKind{"label": stringFlag, "account": stringFlag, "limit": stringFlag, "unread": boolFlag, "json": boolFlag})
 	if err != nil {
@@ -603,29 +664,27 @@ func cmdList(argv []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	label := strings.ToUpper(a.strs["label"])
-	if label == "" {
-		label = "INBOX"
-	}
-	if label == "ALL" {
-		label = store.AllMail
-	}
-	limit := 20
-	fmt.Sscan(a.strs["limit"], &limit)
-	msgs, err := st.RecentMessages(accountID, label, max(limit*3, limit))
+	views, err := findLabel(st, accountID, a.strs["label"])
 	if err != nil {
 		return err
 	}
+	limit, err := readLimit(a)
+	if err != nil {
+		return err
+	}
+	var msgs []model.Message
+	for _, v := range views {
+		found, err := st.RecentMessages(v.accountID, v.labelID, a.bools["unread"], limit)
+		if err != nil {
+			return err
+		}
+		msgs = append(msgs, found...)
+	}
+	slices.SortStableFunc(msgs, func(a, b model.Message) int { return strings.Compare(b.Date, a.Date) })
 	emails := accountEmails(st)
 	rows := []listRow{}
-	for _, m := range msgs {
-		if a.bools["unread"] && !m.Unread {
-			continue
-		}
+	for _, m := range msgs[:min(limit, len(msgs))] {
 		rows = append(rows, toRow(m, emails))
-		if len(rows) >= limit {
-			break
-		}
 	}
 	if a.bools["json"] {
 		return writeJSON(stdout, rows)
@@ -653,8 +712,10 @@ func cmdSearch(argv []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	limit := 20
-	fmt.Sscan(a.strs["limit"], &limit)
+	limit, err := readLimit(a)
+	if err != nil {
+		return err
+	}
 	emails := accountEmails(st)
 	threads, err := st.SearchLocal(accountID, strings.Join(a.pos, " "), limit, emails)
 	if err != nil {

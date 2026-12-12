@@ -6,13 +6,14 @@
 name: "clay-mail"
 arch: ${GOARCH}
 platform: "linux"
-version: "2.0.0"
+# From internal/version/VERSION, by way of the Taskfile.
+version: "${VERSION}"
 section: "default"
 priority: "extra"
-maintainer: ${GIT_COMMITTER_NAME} <${GIT_COMMITTER_EMAIL}>
+maintainer: "Clay Mail contributors"
 description: "A fast desktop Gmail client with an agent approval queue"
 vendor: "Clay Mail"
-homepage: "https://wails.io"
+homepage: "https://github.com/Jishnu-Prasad888/my-mail"
 license: "MIT"
 release: "1"
 
@@ -25,6 +26,8 @@ contents:
     dst: "/usr/share/icons/hicolor/128x128/apps/clay-mail.png"
   - src: "./build/linux/clay-mail.desktop"
     dst: "/usr/share/applications/clay-mail.desktop"
+  - src: "./LICENSE"
+    dst: "/usr/share/doc/clay-mail/copyright"
 
 # Built with -tags gtk3: GTK 3 + WebKitGTK 4.1, available on every current
 # distribution (Ubuntu 22.04+, Debian 12+, Fedora, Arch). The tray uses

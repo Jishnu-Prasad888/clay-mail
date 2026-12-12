@@ -5,6 +5,8 @@ import { anchorOf, type Anchor } from './layers';
 
 export type MenuItem =
   | {
+      /** Tells items with the same label apart. */
+      key?: string;
       label: string;
       hint?: string;
       icon?: ReactNode;
@@ -41,9 +43,9 @@ export function Menu({
         '[role=menuitem]:not(:disabled)',
       ) ?? [],
     );
+    if (buttons.length === 0) return;
     const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    const next = buttons[(index + direction + buttons.length) % buttons.length];
-    next.focus();
+    buttons[(index + direction + buttons.length) % buttons.length].focus();
   };
   return (
     <Popover
@@ -74,7 +76,7 @@ export function Menu({
             <hr key={`divider-${String(index)}`} />
           ) : (
             <button
-              key={item.label}
+              key={item.key ?? item.label}
               type="button"
               role="menuitem"
               className="menu__item"

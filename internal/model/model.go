@@ -39,13 +39,6 @@ type Address struct {
 	Email string `json:"email"`
 }
 
-func (a Address) String() string {
-	if a.Name == "" {
-		return a.Email
-	}
-	return fmt.Sprintf("%q <%s>", a.Name, a.Email)
-}
-
 // Display is the name shown in lists.
 func (a Address) Display() string {
 	if a.Name != "" {
@@ -81,6 +74,20 @@ type ThreadPage struct {
 	Total   int             `json:"total"`
 	// MoreRemote is true when Gmail has older mail than the local cache.
 	MoreRemote bool `json:"moreRemote"`
+}
+
+// SearchPage is the result of a search across accounts.
+type SearchPage struct {
+	Threads []ThreadSummary `json:"threads"`
+	// More: Gmail has more results than were asked for.
+	More bool `json:"more"`
+	// Local lists accounts searched only in the mail stored here, and why.
+	Local []SearchProblem `json:"local"`
+}
+
+type SearchProblem struct {
+	AccountID string `json:"accountId"`
+	Message   string `json:"message"`
 }
 
 type ThreadQuery struct {
@@ -132,6 +139,8 @@ type Thread struct {
 	Subject   string    `json:"subject"`
 	Messages  []Message `json:"messages"`
 	LabelIDs  []string  `json:"labelIds"`
+	// Error says why content that is missing couldn't be downloaded.
+	Error string `json:"error,omitempty"`
 }
 
 // ThreadRef names a conversation.
@@ -153,6 +162,32 @@ type AttachmentInput struct {
 	Data string `json:"data,omitempty"`
 	Path string `json:"path,omitempty"`
 	Size int    `json:"size,omitempty"`
+	// These name an attachment of a received message or draft instead, when
+	// forwarding or reopening a draft.
+	AccountID    string `json:"accountId,omitempty"`
+	MessageID    string `json:"messageId,omitempty"`
+	AttachmentID string `json:"attachmentId,omitempty"`
+}
+
+// MaxAttachments is how much a message can carry. Encoded for mail, this
+// stays under the 35 MB Gmail accepts.
+const MaxAttachments = 25 << 20
+
+// CheckAttachments refuses attachments that are too large together.
+func CheckAttachments(list []AttachmentInput) error {
+	total := 0
+	for _, a := range list {
+		if a.Data != "" {
+			total += len(a.Data) / 4 * 3
+		} else {
+			total += a.Size
+		}
+	}
+	// Base64 padding can add two bytes a file.
+	if total > MaxAttachments+2*len(list) {
+		return Invalid("Attachments must add up to 25 MB or less")
+	}
+	return nil
 }
 
 // ComposeInput is a message being written in the app.
@@ -188,17 +223,10 @@ func (in *ComposeInput) Validate() error {
 	if len(in.Subject) > 2000 {
 		return Invalid("The subject is too long")
 	}
-	total := 0
-	for _, a := range in.Attachments {
-		total += a.Size
-		if total == 0 {
-			total += len(a.Data) * 3 / 4
-		}
+	if hasControl(in.Subject) {
+		return Invalid("The subject can't contain line breaks or control characters")
 	}
-	if total > 24<<20 {
-		return Invalid("Attachments must add up to 25 MB or less")
-	}
-	return nil
+	return CheckAttachments(in.Attachments)
 }
 
 // ---- Agent queue ------------------------------------------------------------
@@ -259,7 +287,7 @@ type QueueInput struct {
 }
 
 func (in *QueueInput) Validate() error {
-	c := ComposeInput{AccountID: in.AccountID, To: in.To, Cc: in.Cc, Bcc: in.Bcc, Subject: in.Subject}
+	c := ComposeInput{AccountID: in.AccountID, To: in.To, Cc: in.Cc, Bcc: in.Bcc, Subject: in.Subject, Attachments: in.Attachments}
 	if err := c.Validate(); err != nil {
 		return err
 	}
@@ -268,6 +296,9 @@ func (in *QueueInput) Validate() error {
 	}
 	if len(in.BodyText)+len(in.BodyHTML) > 2<<20 {
 		return Invalid("The message body is too long")
+	}
+	if hasControl(in.Agent) {
+		return Invalid("The agent name can't contain line breaks or control characters")
 	}
 	if len(in.Agent) > 100 || len(in.Note) > 4000 {
 		return Invalid("The agent name or note is too long")
@@ -315,7 +346,11 @@ type CLIInfo struct {
 	InstallPath string `json:"installPath"`
 	Installed   bool   `json:"installed"`
 	OnPath      bool   `json:"onPath"`
-	Database    string `json:"database"`
+	// Broken: the link in InstallPath points to a file that is gone.
+	Broken bool `json:"broken"`
+	// Blocked: InstallPath holds a file Clay Mail didn't put there.
+	Blocked  bool   `json:"blocked"`
+	Database string `json:"database"`
 }
 
 // ---- Errors -----------------------------------------------------------------

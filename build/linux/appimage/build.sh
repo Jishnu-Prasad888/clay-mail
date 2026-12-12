@@ -1,35 +1,22 @@
 #!/usr/bin/env bash
-# Copyright (c) 2018-Present Lea Anthony
-# SPDX-License-Identifier: MIT
+# Puts the claymail CLI into the AppImage `wails3 generate appimage` made.
+# That tool packs one binary only, but leaves its AppDir and linuxdeploy behind,
+# so this adds the CLI and packs again.
+#
+# usage: build.sh <app name> <build dir> <output dir> <claymail binary>
+set -euo pipefail
 
-# Fail script on any error
-set -euxo pipefail
+name=$1
+build=$(realpath "$2")
+out=$(realpath "$3")
+cli=$(realpath "$4")
+arch=$(uname -m)
 
-# Define variables
-APP_DIR="${APP_NAME}.AppDir"
+install -m 755 "$cli" "$build/$name-$arch.AppDir/usr/bin/claymail"
 
-# Create AppDir structure
-mkdir -p "${APP_DIR}/usr/bin"
-cp -r "${APP_BINARY}" "${APP_DIR}/usr/bin/"
-cp "${ICON_PATH}" "${APP_DIR}/"
-cp "${DESKTOP_FILE}" "${APP_DIR}/"
-
-if [[ $(uname -m) == *x86_64* ]]; then
-    # Download linuxdeploy and make it executable
-    wget -q -4 -N https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-    chmod +x linuxdeploy-x86_64.AppImage
-
-    # Run linuxdeploy to bundle the application
-    ./linuxdeploy-x86_64.AppImage --appdir "${APP_DIR}" --output appimage
-else
-    # Download linuxdeploy and make it executable (arm64)
-    wget -q -4 -N https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-aarch64.AppImage
-    chmod +x linuxdeploy-aarch64.AppImage
-
-    # Run linuxdeploy to bundle the application (arm64)
-    ./linuxdeploy-aarch64.AppImage --appdir "${APP_DIR}" --output appimage
-fi
-
-# Rename the generated AppImage
-mv "${APP_NAME}*.AppImage" "${APP_NAME}.AppImage"
-
+cd "$build"
+# The libraries are already stripped or can't be (see NO_STRIP in Wails' docs).
+export NO_STRIP=1 OUTPUT="$name-$arch.AppImage"
+"./linuxdeploy-$arch.AppImage" --appimage-extract-and-run \
+  --appdir "$name-$arch.AppDir" --output appimage
+mv -f "$OUTPUT" "$out/"

@@ -32,6 +32,7 @@ tasks:
     sources:
       - cmd/claymail/**/*.go
       - internal/**/*.go
+      - internal/version/VERSION
       - internal/store/migrations/*.sql
     generates:
       - '{{.BIN_DIR}}/claymail{{if eq OS "windows"}}.exe{{end}}'

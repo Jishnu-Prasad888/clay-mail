@@ -25,14 +25,19 @@ export function ConfirmDialog({
       onClose={onCancel}
       actions={
         <>
-          <button type="button" className="text-button" onClick={onCancel}>
+          <button
+            type="button"
+            className="text-button"
+            data-autofocus={danger || undefined}
+            onClick={onCancel}
+          >
             {cancel}
           </button>
           <button
             type="button"
             className="text-button text-button--strong"
             data-danger={danger}
-            data-autofocus
+            data-autofocus={!danger || undefined}
             onClick={onConfirm}
           >
             {confirm}

@@ -443,6 +443,32 @@ input[type='checkbox']:not(.switch):indeterminate {
   overflow: hidden;
   white-space: nowrap;
 }
+.thread-row__subject:focus-visible,
+.queue-row:focus-visible {
+  outline: none;
+}
+/* The whole row shows the focus, not just the subject in it. */
+.thread-row:has(.thread-row__subject:focus-visible),
+.queue-row:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent-ink) 70%, transparent);
+  outline-offset: -2px;
+}
+.list-notice {
+  display: flex;
+  gap: 10px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--divider);
+  background: var(--warn-container);
+  color: var(--text);
+  font-size: 13px;
+}
+.list-notice svg {
+  flex: none;
+  margin-top: 2px;
+}
+.list-notice p {
+  margin: 0;
+}
 .thread-row__subject {
   flex: 0 1 auto;
   min-width: 0;
@@ -479,10 +505,12 @@ input[type='checkbox']:not(.switch):indeterminate {
   background: linear-gradient(to right, transparent, var(--row-bg) 16px);
   transform: translateY(-50%);
 }
-.thread-row:hover .thread-row__hover {
+.thread-row:hover .thread-row__hover,
+.thread-row:has(:focus-visible) .thread-row__hover {
   display: flex;
 }
-.thread-row:hover .thread-row__meta {
+.thread-row:hover .thread-row__meta,
+.thread-row:has(:focus-visible) .thread-row__meta {
   visibility: hidden;
 }
 .label-chip {
@@ -602,6 +630,52 @@ input[type='checkbox']:not(.switch):indeterminate {
   font-weight: 700;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+button.message-card__name,
+.message-card__fold {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+.message-card__fold {
+  color: var(--text);
+}
+.message-card__unsubscribe {
+  margin-left: 8px;
+  font-size: 12px;
+}
+.message-card__failed {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--surface-1);
+}
+.message-card__failed > svg {
+  flex: none;
+  color: var(--danger);
+}
+.message-card__failed p {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+.message-card__failed small {
+  display: block;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.thread-toolbar__star {
+  width: 40px;
+  height: 40px;
 }
 .message-card__snippet {
   overflow: hidden;
@@ -804,6 +878,20 @@ button.attachment-chip:hover {
 .thread-view__composer {
   margin: 24px 0 0;
 }
+/* Leaves room to scroll what an open composer covers, and keeps buttons clear
+   of minimised ones. */
+.app-shell[data-composing='minimized'] .main-surface {
+  margin-bottom: 48px;
+}
+.app-shell[data-composing='open']
+  :is(
+    .thread-view__scroll,
+    .thread-rows,
+    .queue-detail-pane,
+    .settings-content
+  ) {
+  padding-bottom: min(560px, 70vh);
+}
 /* ---- Composer ------------------------------------------------------------------ */
 .composer-dock {
   position: fixed;
@@ -839,6 +927,9 @@ button.attachment-chip:hover {
 }
 .composer[data-minimized='true'] {
   flex-basis: 280px;
+}
+.composer[inert] .composer__body {
+  opacity: 0.6;
 }
 /* A reply written inside its conversation: part of the page, not a window. */
 .composer--inline {
@@ -1184,6 +1275,7 @@ button.attachment-chip:hover {
   color: var(--text-2);
   font-size: 14px;
   font-weight: 500;
+  white-space: nowrap;
 }
 .queue-tabs button:hover {
   background: var(--hover);
@@ -1220,6 +1312,19 @@ button.attachment-chip:hover {
   overflow: auto;
   border-right: 1px solid var(--divider);
   list-style: none;
+}
+.queue-layout[data-narrow='true'] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.queue-layout > [hidden] {
+  display: none;
+}
+.queue-layout[data-narrow='true'] .queue-list {
+  border-right: 0;
+}
+.queue-detail__back {
+  align-self: flex-start;
+  margin: -8px 0 -4px -12px;
 }
 .queue-list .empty-state {
   margin-top: 48px;
@@ -1300,6 +1405,7 @@ button.attachment-chip:hover {
   font-weight: 500;
 }
 .queue-detail-pane {
+  container-type: inline-size;
   min-width: 0;
   overflow: auto;
 }
@@ -1315,6 +1421,17 @@ button.attachment-chip:hover {
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: start;
   gap: 16px;
+}
+/* In little room the status goes under the title instead of squeezing it. */
+@container (max-width: 560px) {
+  .queue-detail {
+    padding-inline: 16px;
+  }
+  .queue-detail__header .status-badge {
+    grid-row: 2;
+    grid-column: 2;
+    justify-self: start;
+  }
 }
 .queue-detail__header h2 {
   margin: 0 0 4px;
@@ -1432,9 +1549,6 @@ button.attachment-chip:hover {
   margin: 0;
   padding: 0;
   border: 0;
-}
-.attachment-chip--static {
-  cursor: default;
 }
 .queue-actions {
   position: sticky;

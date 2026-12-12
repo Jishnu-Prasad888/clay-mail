@@ -19,9 +19,6 @@ import (
 	"github.com/Jishnu-Prasad888/my-mail/internal/syncer"
 )
 
-// version is set at build time with -ldflags "-X main.version=...".
-var version = "1.0.0"
-
 //go:embed all:frontend/dist
 var assets embed.FS
 
@@ -66,6 +63,8 @@ func main() {
 			desktop.Emit("data-changed", []string{"accounts"})
 		}
 	}
+	desktop.engine = engine
+	desktop.link = mailtoArg(os.Args[1:])
 	svc := &MailService{store: db, auth: authSvc, engine: engine, dataDir: dir, desktop: desktop}
 
 	app := application.New(application.Options{
@@ -82,8 +81,11 @@ func main() {
 		},
 		SingleInstance: &application.SingleInstanceOptions{
 			UniqueID: paths.AppID,
-			OnSecondInstanceLaunch: func(application.SecondInstanceData) {
+			OnSecondInstanceLaunch: func(data application.SecondInstanceData) {
 				desktop.ShowWindow()
+				if link := mailtoArg(data.Args); link != "" {
+					desktop.openLink(link)
+				}
 			},
 		},
 		Linux: application.LinuxOptions{ProgramName: "clay-mail"},
@@ -136,9 +138,11 @@ func main() {
 	app.OnShutdown(func() {
 		desktop.quitting.Store(true)
 		cancel()
+		desktop.drain()
 	})
 	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		desktop.reconcileAutostart(prefs.Autostart)
+		_ = os.RemoveAll(paths.ComposeAttachments(dir))
 		if auth, err := desktop.notifier.CheckNotificationAuthorization(); err == nil && !auth {
 			_, _ = desktop.notifier.RequestNotificationAuthorization()
 		}
@@ -178,7 +182,11 @@ func setupTray(app *application.App, d *Desktop, engine *syncer.Engine) {
 	menu.AddSeparator()
 	menu.Add("Quit").OnClick(func(*application.Context) {
 		d.quitting.Store(true)
-		app.Quit()
+		d.window.Hide()
+		go func() {
+			d.drain()
+			app.Quit()
+		}()
 	})
 	tray.SetMenu(menu)
 	tray.OnClick(func() {

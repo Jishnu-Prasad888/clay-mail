@@ -49,6 +49,14 @@ export interface AttachmentInput {
     "data"?: string;
     "path"?: string;
     "size"?: number;
+
+    /**
+     * These name an attachment of a received message or draft instead, when
+     * forwarding or reopening a draft.
+     */
+    "accountId"?: string;
+    "messageId"?: string;
+    "attachmentId"?: string;
 }
 
 export interface AuthProgress {
@@ -67,6 +75,16 @@ export interface CLIInfo {
     "installPath": string;
     "installed": boolean;
     "onPath": boolean;
+
+    /**
+     * Broken: the link in InstallPath points to a file that is gone.
+     */
+    "broken": boolean;
+
+    /**
+     * Blocked: InstallPath holds a file Clay Mail didn't put there.
+     */
+    "blocked": boolean;
     "database": string;
 }
 
@@ -251,6 +269,28 @@ export interface QueueItem {
     "decidedAt"?: string;
 }
 
+/**
+ * SearchPage is the result of a search across accounts.
+ */
+export interface SearchPage {
+    "threads": ThreadSummary[] | null;
+
+    /**
+     * More: Gmail has more results than were asked for.
+     */
+    "more": boolean;
+
+    /**
+     * Local lists accounts searched only in the mail stored here, and why.
+     */
+    "local": SearchProblem[] | null;
+}
+
+export interface SearchProblem {
+    "accountId": string;
+    "message": string;
+}
+
 export interface SyncState {
     /**
      * idle | syncing | offline | error
@@ -266,6 +306,11 @@ export interface Thread {
     "subject": string;
     "messages": Message[] | null;
     "labelIds": string[] | null;
+
+    /**
+     * Error says why content that is missing couldn't be downloaded.
+     */
+    "error"?: string;
 }
 
 export interface ThreadPage {

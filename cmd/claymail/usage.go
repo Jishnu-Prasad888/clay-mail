@@ -26,14 +26,16 @@ The queue
   claymail queue list [--status pending|rejected|sending|sent|discarded|all]
   claymail queue show ID           status, content and the user's feedback
   claymail queue revise ID [--body …] [--subject …] [--to …] [--attach …] [--note …]
-                                   change a pending/rejected message; it returns to pending
+                                   change a pending/rejected message; it returns to pending.
+                                   What you leave out stays. To take things out: --clear-cc,
+                                   --clear-bcc, --remove-attach NAME, --clear-attach
   claymail queue withdraw ID       discard a message you no longer want sent
   claymail wait ID [--timeout D]   block until sent (exit 0), rejected (3),
                                    discarded (4) or timed out (5)
 
 Reading (local cache; the user can turn this off)
   claymail accounts                signed-in accounts; * marks the default
-  claymail list [--label INBOX|SENT|STARRED|ALL|…] [--account ADDR] [--unread] [--limit N]
+  claymail list [--label INBOX|SENT|ALL|"Label name"|…] [--account ADDR] [--unread] [--limit N]
   claymail search WORDS [--account ADDR] [--limit N]
   claymail read MESSAGE_ID [--thread]
 
@@ -88,7 +90,9 @@ The JSON result has an "id" such as "q-7mx2kp9a". Keep it.
 - sent: done. "sentMessageId" is the Gmail id.
 - rejected: read "feedback" — the user's reason. Fix the message with
   ` + "`claymail queue revise ID --body - --note \"what changed\"`" + `; it goes back to pending.
-  Don't send a new copy; revise the rejected one.
+  Don't send a new copy; revise the rejected one. Options you leave out keep
+  their value, and --attach adds files. To take something out, use --clear-cc,
+  --clear-bcc, --remove-attach NAME (repeatable) or --clear-attach.
 - discarded: the user doesn't want it. Don't resend it.
 - pending with "error": Gmail refused it after approval; the error says why.
 

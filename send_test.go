@@ -97,7 +97,7 @@ func (n *quietNotifier) SyncState(model.SyncState)              {}
 func (n *quietNotifier) DataChanged([]string)                   {}
 func (n *quietNotifier) Error(string)                           {}
 func (n *quietNotifier) NewMail(model.Account, []model.Message) {}
-func (n *quietNotifier) SendFailed(_, message string)           { n.failures = append(n.failures, message) }
+func (n *quietNotifier) SendFailed(_, message, _ string)        { n.failures = append(n.failures, message) }
 
 func sendService(t *testing.T) (*MailService, *fakeGmail, *quietNotifier) {
 	t.Helper()
@@ -127,7 +127,7 @@ func mailTo(draftID string) model.ComposeInput {
 
 func mustSend(t *testing.T, s *MailService, in model.ComposeInput) int64 {
 	t.Helper()
-	token, err := s.Send(in)
+	token, err := s.Send(t.Context(), in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestUndoDuringTheRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := s.ApproveQueueItem(item.ID)
+	token, err := s.ApproveQueueItem(item.ID, item.Revision)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestExpiredSignInKeepsMail(t *testing.T) {
 	if _, ok := s.store.NextMutationAt(); ok {
 		t.Fatal("parked mail must not keep the upload timer running")
 	}
-	if _, err := s.Send(mailTo("")); err == nil {
+	if _, err := s.Send(t.Context(), mailTo("")); err == nil {
 		t.Fatal("new mail must be refused until the account is reconnected")
 	}
 	g.tokenErr = nil
@@ -354,7 +354,7 @@ func TestRefusedMailIsKeptSomewhere(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.ApproveQueueItem(item.ID); err != nil {
+		if _, err := s.ApproveQueueItem(item.ID, item.Revision); err != nil {
 			t.Fatal(err)
 		}
 		s.engine.Flush(t.Context())

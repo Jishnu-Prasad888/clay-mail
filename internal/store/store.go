@@ -83,6 +83,12 @@ func (s *Store) migrate() error {
 			tx.Rollback()
 			return fmt.Errorf("%s: %w", entry.Name(), err)
 		}
+		if n == 3 {
+			if err := indexHTMLBodies(tx); err != nil {
+				tx.Rollback()
+				return fmt.Errorf("%s: %w", entry.Name(), err)
+			}
+		}
 		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", n)); err != nil {
 			tx.Rollback()
 			return err
@@ -95,7 +101,10 @@ func (s *Store) migrate() error {
 	return nil
 }
 
-func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+// stamp writes every digit, so times also compare correctly as text.
+func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000000Z07:00") }
+
+func now() string { return stamp(time.Now()) }
 
 func boolInt(b bool) int {
 	if b {
@@ -311,13 +320,6 @@ func (s *Store) SetLabelCounts(accountID, labelID string, unread, total int) err
 	return err
 }
 
-// AdjustUnread nudges a cached unread count after a local change, until the
-// next sync brings Gmail's own number.
-func (s *Store) AdjustUnread(accountID, labelID string, delta int) error {
-	_, err := s.db.Exec("UPDATE labels SET unread=MAX(0, unread+?) WHERE account_id=? AND id=?", delta, accountID, labelID)
-	return err
-}
-
 func (s *Store) Labels() ([]model.Label, error) {
 	rows, err := s.db.Query("SELECT account_id,id,name,type,color,text_color,unread,total,hidden FROM labels ORDER BY account_id, type, lower(name)")
 	if err != nil {
@@ -344,6 +346,36 @@ func (s *Store) UnreadInbox() int {
 	return n
 }
 
+// ---- Cache size -------------------------------------------------------------
+
+// CacheSize is how many bytes of message content are stored.
+func (s *Store) CacheSize() (int64, error) {
+	var n int64
+	err := s.db.QueryRow("SELECT COALESCE(SUM(octet_length(body_html)+octet_length(body_text)),0) FROM messages WHERE body_loaded=1").Scan(&n)
+	return n, err
+}
+
+// TrimBodies drops the content of the oldest messages until at most limit
+// bytes are left. Lists and search keep working; opening a message downloads
+// it again.
+func (s *Store) TrimBodies(limit int64) error {
+	_, err := s.db.Exec(`UPDATE messages SET body_loaded=0, body_html='', body_text='' WHERE rowid IN (
+		SELECT rowid FROM (
+			SELECT rowid, SUM(octet_length(body_html)+octet_length(body_text)) OVER (ORDER BY internal_date DESC, id) total
+			FROM messages WHERE body_loaded=1 AND draft_id=''
+		) WHERE total>?)`, limit)
+	return err
+}
+
+// ClearBodies drops all downloaded content and shrinks the database file.
+func (s *Store) ClearBodies() error {
+	if err := s.TrimBodies(-1); err != nil {
+		return err
+	}
+	_, err := s.db.Exec("VACUUM")
+	return err
+}
+
 // ---- Cursors ----------------------------------------------------------------
 
 func (s *Store) Cursor(accountID, labelID string) (token string, exhausted, ok bool, err error) {
@@ -362,9 +394,38 @@ func (s *Store) SetCursor(accountID, labelID, token string, exhausted bool) erro
 	return err
 }
 
-func (s *Store) ClearCursors(accountID string) error {
-	_, err := s.db.Exec("DELETE FROM label_cursors WHERE account_id=?", accountID)
-	return err
+// Cursor is where "load older" continues for a label.
+type Cursor struct {
+	Label, Token string
+}
+
+// FinishFullSync records a complete download in one step. With replace set,
+// cached mail that isn't in ids is dropped, which is how mail deleted on the
+// server disappears after Gmail's history has expired.
+func (s *Store) FinishFullSync(accountID string, ids []string, cursors []Cursor, historyID string, replace bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if replace {
+		if _, err := tx.Exec("DELETE FROM messages WHERE account_id=? AND id NOT IN (SELECT value FROM json_each(?))", accountID, mustJSON(nonNil(ids))); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DELETE FROM label_cursors WHERE account_id=?", accountID); err != nil {
+			return err
+		}
+	}
+	for _, c := range cursors {
+		if _, err := tx.Exec("INSERT OR REPLACE INTO label_cursors(account_id,label_id,page_token,exhausted) VALUES(?,?,?,?)",
+			accountID, c.Label, c.Token, boolInt(c.Token == "")); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec("UPDATE accounts SET history_id=? WHERE id=?", historyID, accountID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ---- Mutations --------------------------------------------------------------
@@ -380,48 +441,131 @@ type Mutation struct {
 // Enqueue stores a change to upload once delay has passed.
 func (s *Store) Enqueue(m Mutation, delay time.Duration) (int64, error) {
 	res, err := s.db.Exec("INSERT INTO mutations(account_id,op,payload,not_before,created_at) VALUES(?,?,?,?,?)",
-		m.AccountID, m.Op, mustJSON(m.Payload), time.Now().Add(delay).UTC().Format(time.RFC3339Nano), now())
+		m.AccountID, m.Op, mustJSON(m.Payload), stamp(time.Now().Add(delay)), now())
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
 }
 
-// DueMutations returns changes ready to upload, oldest first. Those of an
-// account that has to be reconnected wait until it is.
-func (s *Store) DueMutations(limit int) ([]Mutation, error) {
-	rows, err := s.db.Query(`SELECT id,account_id,op,payload,attempts FROM mutations WHERE state='queued' AND not_before<=?
-		AND account_id NOT IN (SELECT id FROM accounts WHERE needs_reauth=1) ORDER BY id LIMIT ?`,
-		time.Now().UTC().Format(time.RFC3339Nano), limit)
+// scheduled is a waiting change and when it may go out.
+type scheduled struct {
+	Mutation
+	at time.Time
+}
+
+// touches lists the messages a change affects; mail being sent affects none.
+func (m Mutation) touches() []string {
+	if m.Op == "send" {
+		return nil
+	}
+	return model.Strs(m.Payload, "ids")
+}
+
+// Blocker keeps changes to a message in order: once one has to wait, later
+// ones for the same message wait with it.
+type Blocker map[string]bool
+
+// Blocked reports whether m must wait for an earlier change.
+func (b Blocker) Blocked(m Mutation) bool {
+	for _, id := range m.touches() {
+		if b[m.AccountID+"/"+id] {
+			return true
+		}
+	}
+	return false
+}
+
+// Block makes later changes to m's messages wait.
+func (b Blocker) Block(m Mutation) {
+	for _, id := range m.touches() {
+		b[m.AccountID+"/"+id] = true
+	}
+}
+
+// schedule lists waiting changes that nothing earlier holds back, oldest
+// first. Those of an account that has to be reconnected wait until it is.
+// Mail that isn't due yet comes without its payload, which can be large.
+func (s *Store) schedule() ([]scheduled, error) {
+	t := time.Now()
+	rows, err := s.db.Query(`SELECT id,account_id,op,CASE WHEN op='send' AND not_before>? THEN '{}' ELSE payload END,attempts,not_before,state
+		FROM mutations WHERE account_id NOT IN (SELECT id FROM accounts WHERE needs_reauth=1) ORDER BY id`, stamp(t))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Mutation
+	var out []scheduled
+	blocked := Blocker{}
 	for rows.Next() {
-		var m Mutation
-		var payload string
-		if err := rows.Scan(&m.ID, &m.AccountID, &m.Op, &payload, &m.Attempts); err != nil {
+		var m scheduled
+		var payload, at, state string
+		if err := rows.Scan(&m.ID, &m.AccountID, &m.Op, &payload, &m.Attempts, &at, &state); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(payload), &m.Payload)
 		if m.Payload == nil {
 			m.Payload = model.JSON{}
 		}
-		out = append(out, m)
+		m.at, _ = time.Parse(time.RFC3339Nano, at)
+		held := blocked.Blocked(m.Mutation)
+		if held || state != "queued" || m.at.After(t) {
+			blocked.Block(m.Mutation)
+		}
+		if !held && state == "queued" {
+			out = append(out, m)
+		}
 	}
 	return out, rows.Err()
 }
 
-// NextMutationAt is when the next delayed change becomes due.
+// DueMutations returns changes ready to upload, oldest first.
+func (s *Store) DueMutations(limit int) ([]Mutation, error) {
+	waiting, err := s.schedule()
+	if err != nil {
+		return nil, err
+	}
+	t := time.Now()
+	var out []Mutation
+	for _, m := range waiting {
+		// Mail that came due just now was read without its payload; it is
+		// picked up in the next round.
+		if m.at.After(t) || (m.Op == "send" && len(m.Payload) == 0) {
+			continue
+		}
+		if out = append(out, m.Mutation); len(out) == limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// NextMutationAt is when the next waiting change may go out.
 func (s *Store) NextMutationAt() (time.Time, bool) {
-	var v sql.NullString
-	if err := s.db.QueryRow(`SELECT MIN(not_before) FROM mutations WHERE state='queued'
-		AND account_id NOT IN (SELECT id FROM accounts WHERE needs_reauth=1)`).Scan(&v); err != nil || !v.Valid {
+	waiting, err := s.schedule()
+	if err != nil || len(waiting) == 0 {
 		return time.Time{}, false
 	}
-	t, err := time.Parse(time.RFC3339Nano, v.String)
-	return t, err == nil
+	next := waiting[0].at
+	for _, m := range waiting[1:] {
+		if m.at.Before(next) {
+			next = m.at
+		}
+	}
+	return next, true
+}
+
+// ExpediteSends makes mail that only waits for the undo delay due now, and
+// returns how many messages are waiting to be sent.
+func (s *Store) ExpediteSends() int {
+	_, _ = s.db.Exec("UPDATE mutations SET not_before=? WHERE op='send' AND state='queued' AND attempts=0", now())
+	return s.PendingSends()
+}
+
+// PendingSends counts messages waiting to be sent.
+func (s *Store) PendingSends() int {
+	var n int
+	_ = s.db.QueryRow("SELECT COUNT(*) FROM mutations WHERE op='send'").Scan(&n)
+	return n
 }
 
 // ClaimMutation marks a change as being uploaded. It reports false when the
@@ -459,13 +603,13 @@ func (s *Store) MutationDone(id int64) error {
 }
 
 func (s *Store) MutationRetry(id int64, message string, at time.Time) error {
-	_, err := s.db.Exec("UPDATE mutations SET state='queued', attempts=attempts+1, last_error=?, not_before=? WHERE id=?", message, at.UTC().Format(time.RFC3339Nano), id)
+	_, err := s.db.Exec("UPDATE mutations SET state='queued', attempts=attempts+1, last_error=?, not_before=? WHERE id=?", message, stamp(at), id)
 	return err
 }
 
 // CancelMutation removes a change that has not been uploaded yet. It reports
-// false once an upload has started, and for mail also after a failed try:
-// Google may have sent it even though no answer arrived.
+// false once an upload has started, also after a failed try: Google may have
+// done it even though no answer arrived.
 func (s *Store) CancelMutation(id int64) (Mutation, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -474,7 +618,7 @@ func (s *Store) CancelMutation(id int64) (Mutation, bool, error) {
 	defer tx.Rollback()
 	var m Mutation
 	var payload string
-	err = tx.QueryRow("SELECT id,account_id,op,payload FROM mutations WHERE id=? AND state='queued' AND (op<>'send' OR attempts=0)", id).Scan(&m.ID, &m.AccountID, &m.Op, &payload)
+	err = tx.QueryRow("SELECT id,account_id,op,payload FROM mutations WHERE id=? AND state='queued' AND attempts=0", id).Scan(&m.ID, &m.AccountID, &m.Op, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, false, nil
 	}

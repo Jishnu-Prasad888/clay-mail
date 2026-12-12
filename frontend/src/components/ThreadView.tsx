@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Archive,
   ArrowLeft,
+  CircleAlert,
   Download,
   FileText,
   Forward,
@@ -14,13 +15,18 @@ import {
   ShieldAlert,
   ShieldCheck,
   Star,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import type { Account, Attachment, Label, Message, Thread } from '../domain';
 import { displayName, fileSize, fullDate, listDate } from '../lib/format';
+import { filesOf } from '../lib/attachments';
 import { labelName, visibleLabelIds } from '../lib/labels';
+import { unsubscribeLink } from '../lib/mailto';
+import { threadKey } from '../lib/threads';
 import { SenderAvatar } from './Avatar';
+import { labelItems } from './labelItems';
 import { MessageBody } from './MessageBody';
 import type { ThreadAction } from './ThreadList';
 import { Menu } from './ui/Menu';
@@ -44,6 +50,9 @@ type ThreadViewProps = {
   onEditDraft: (message: Message) => void;
   onStarMessage: (message: Message, starred: boolean) => void;
   onUnreadFrom: (message: Message) => void;
+  onLabel: (label: Label, add: boolean) => void;
+  /** Downloads the conversation again after it failed to load. */
+  onRetry: () => void;
   onDownload: (message: Message, attachment: Attachment) => void;
   onLink: (url: string) => void;
   onRemoveLabel: (labelId: string) => void;
@@ -92,6 +101,9 @@ function AttachmentChip({
 function MessageCard({
   message,
   expanded,
+  loading,
+  error,
+  onRetry,
   me,
   allowImages,
   allowScripts,
@@ -106,6 +118,10 @@ function MessageCard({
 }: {
   message: Message;
   expanded: boolean;
+  loading: boolean;
+  /** Why the message couldn't be downloaded. */
+  error?: string;
+  onRetry: () => void;
   me?: Account;
   allowImages: boolean;
   allowScripts: boolean;
@@ -124,15 +140,11 @@ function MessageCard({
       ? me.displayName || 'me'
       : displayName(message.from);
   const isDraft = message.labelIds.includes('DRAFT');
-  // Invitations carry the same invite.ics as the calendar part and as an
-  // attachment; show each file once.
-  const files = message.attachments.filter(
-    (a, i, all) =>
-      !a.inline &&
-      all.findIndex(
-        (b) => !b.inline && b.filename === a.filename && b.size === a.size,
-      ) === i,
-  );
+  const files = filesOf(message);
+  const spam = message.labelIds.includes('SPAM');
+  const unsubscribe = spam
+    ? undefined
+    : unsubscribeLink(message.listUnsubscribe);
 
   if (!expanded) {
     return (
@@ -141,9 +153,14 @@ function MessageCard({
         onClick={onToggle}
       >
         <SenderAvatar name={name} email={message.from.email} />
-        <span className="message-card__name">
+        {/* Its click reaches the card, which does the rest. */}
+        <button
+          type="button"
+          className="message-card__name"
+          aria-expanded={false}
+        >
           {isDraft ? <span className="draft-tag">Draft</span> : name}
-        </span>
+        </button>
         <span className="message-card__snippet">{message.snippet}</span>
         <time dateTime={message.date}>{listDate(message.date)}</time>
       </article>
@@ -156,10 +173,28 @@ function MessageCard({
         <SenderAvatar name={name} email={message.from.email} />
         <div className="message-card__who" onClick={onToggle}>
           <div>
-            <strong>
+            <button
+              type="button"
+              className="message-card__fold"
+              aria-expanded
+              title="Fold this message"
+            >
               {isDraft ? <span className="draft-tag">Draft</span> : name}
-            </strong>{' '}
+            </button>{' '}
             <span className="muted">&lt;{message.from.email}&gt;</span>
+            {unsubscribe && (
+              <button
+                type="button"
+                className="link-button message-card__unsubscribe"
+                title={unsubscribe}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onLink(unsubscribe);
+                }}
+              >
+                Unsubscribe
+              </button>
+            )}
           </div>
           <div className="message-card__to">{recipients(message, me)}</div>
         </div>
@@ -212,15 +247,31 @@ function MessageCard({
         </button>
       </header>
       {!message.bodyLoaded && !message.bodyHtml && !message.bodyText ? (
-        <p className="message-card__pending">
-          <span className="spinner spinner--small" /> {message.snippet}
-        </p>
+        loading ? (
+          <p className="message-card__pending" role="status">
+            <span className="spinner spinner--small" aria-hidden="true" />
+            <span className="sr-only">Loading the message</span>
+            {message.snippet}
+          </p>
+        ) : (
+          <div className="message-card__failed" role="alert">
+            <CircleAlert size={18} />
+            <p>
+              Couldn’t load this message.{error ? ` ${error}` : ''}
+              <small>{message.snippet}</small>
+            </p>
+            <button type="button" className="text-button" onClick={onRetry}>
+              Try again
+            </button>
+          </div>
+        )
       ) : (
         <MessageBody
           html={message.bodyHtml}
           text={message.bodyText}
           allowImages={allowImages}
           allowScripts={allowScripts}
+          spam={spam}
           dark={dark}
           onLink={onLink}
         />
@@ -294,21 +345,34 @@ export function ThreadView({
   onDownload,
   onLink,
   onRemoveLabel,
+  onLabel,
+  onRetry,
   composer,
 }: ThreadViewProps) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-  const [shownFor, setShownFor] = useState<string>();
+  const [labelMenu, setLabelMenu] = useState<Anchor>();
+  // Which messages of which conversation have been decided on.
+  const [seen, setSeen] = useState<{ key: string; ids: readonly string[] }>();
   // Gmail opens unread messages and the newest one; older read ones fold.
-  if (thread && shownFor !== thread.threadId) {
-    setShownFor(thread.threadId);
-    const open = new Set<string>();
-    thread.messages.forEach((m, i) => {
-      if (m.unread || i === thread.messages.length - 1) open.add(m.id);
-    });
-    setExpanded(open);
+  // The same goes for messages that arrive while the conversation is open.
+  if (thread) {
+    const key = threadKey(thread);
+    const known = seen?.key === key ? seen.ids : [];
+    const fresh = thread.messages.filter((m) => !known.includes(m.id));
+    if (seen?.key !== key || fresh.length > 0) {
+      const newest = thread.messages.at(-1);
+      const open = new Set(seen?.key === key ? expanded : []);
+      for (const m of fresh) {
+        // A reply that was just saved as a draft stays folded.
+        if (seen?.key === key && m.labelIds.includes('DRAFT')) continue;
+        if (m.unread || m === newest) open.add(m.id);
+      }
+      setSeen({ key, ids: thread.messages.map((m) => m.id) });
+      setExpanded(open);
+    }
   }
   const scroller = useRef<HTMLDivElement>(null);
-  const threadId = thread?.threadId;
+  const threadId = thread && threadKey(thread);
   // A long conversation opens at its first unfolded message, not at the top.
   // Mail reports its height late, so hold the place until the reader acts.
   useLayoutEffect(() => {
@@ -346,6 +410,8 @@ export function ThreadView({
   const last = thread?.messages
     .filter((m) => !m.labelIds.includes('DRAFT'))
     .at(-1);
+  const starred = thread?.messages.some((m) => m.starred) ?? false;
+  const important = thread?.labelIds.includes('IMPORTANT') ?? false;
   const chips = visibleLabelIds(thread?.labelIds ?? []);
 
   return (
@@ -431,6 +497,40 @@ export function ThreadView({
         >
           <Mail size={18} />
         </button>
+        <button
+          type="button"
+          className="star-button thread-toolbar__star"
+          data-on={starred}
+          aria-label={starred ? 'Unstar conversation' : 'Star conversation'}
+          title={starred ? 'Unstar (s)' : 'Star (s)'}
+          aria-pressed={starred}
+          disabled={!thread}
+          onClick={() => onAction(starred ? 'unstar' : 'star')}
+        >
+          <Star size={18} fill={starred ? 'currentColor' : 'none'} />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={important ? 'Mark as not important' : 'Mark as important'}
+          title={important ? 'Mark as not important' : 'Mark as important'}
+          aria-pressed={important}
+          disabled={!thread}
+          onClick={() => onAction(important ? 'unimportant' : 'important')}
+        >
+          <CircleAlert size={18} color={important ? '#e8a90c' : undefined} />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Labels"
+          title="Labels"
+          aria-haspopup="menu"
+          disabled={!thread}
+          onClick={(event) => setLabelMenu(anchorOf(event.currentTarget))}
+        >
+          <Tag size={18} />
+        </button>
         <span className="list-toolbar__spacer" />
         {!fullWidth && (
           <button
@@ -446,14 +546,28 @@ export function ThreadView({
       </div>
 
       {loading && !thread && (
-        <div className="thread-view__state">
-          <span className="spinner" />
+        <div className="thread-view__state" role="status">
+          <span className="spinner" aria-hidden="true" />
+          <span className="sr-only">Loading the conversation</span>
         </div>
       )}
       {error && !thread && (
         <div className="thread-view__state" role="alert">
           <p>{error}</p>
+          <button type="button" className="outlined-button" onClick={onRetry}>
+            Try again
+          </button>
         </div>
+      )}
+      {labelMenu && thread && (
+        <Menu
+          anchor={labelMenu}
+          label="Label as"
+          onClose={() => setLabelMenu(undefined)}
+          items={labelItems([thread], labels, accounts, (_, label, add) =>
+            onLabel(label, add),
+          )}
+        />
       )}
 
       {thread && (
@@ -477,7 +591,7 @@ export function ThreadView({
                       : undefined
                   }
                 >
-                  {labelName(id, labels)}
+                  {labelName(id, labels, thread.accountId)}
                   {label?.type === 'user' && (
                     <button
                       type="button"
@@ -501,6 +615,9 @@ export function ThreadView({
                 message={message}
                 me={me}
                 expanded={expanded.has(message.id)}
+                loading={loading}
+                error={thread.error}
+                onRetry={onRetry}
                 allowImages={allowImages}
                 allowScripts={allowScripts}
                 dark={dark}

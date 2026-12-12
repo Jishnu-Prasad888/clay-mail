@@ -11,22 +11,33 @@ import {
   X,
 } from 'lucide-react';
 import type { Account } from '../domain';
-import type { ComposeDraft } from '../lib/compose';
+import { readFiles } from '../lib/attachments';
+import {
+  changeAccount,
+  commitTyped,
+  mentionsAttachment,
+  recipientsOf,
+  type ComposeDraft,
+} from '../lib/compose';
 import { fileSize, isEmail } from '../lib/format';
-import { fileToBase64 } from '../lib/ipc';
 import { htmlToText } from '../lib/text';
+import { ConfirmDialog } from './Prompts';
 import { RecipientField } from './RecipientField';
 import { RichEditor } from './RichEditor';
 
 type ComposerProps = {
   draft: ComposeDraft;
   accounts: readonly Account[];
+  signatures: Readonly<Record<string, string>>;
   saving: boolean;
+  /** Being sent, or saved to close: can't be changed until that is done. */
+  busy?: 'sending' | 'closing';
   savedAt?: number;
   onChange: (draft: ComposeDraft) => void;
   onSend: (draft: ComposeDraft) => void;
   onClose: (draft: ComposeDraft) => void;
   onDiscard: (draft: ComposeDraft) => void;
+  onMinimize: (draft: ComposeDraft, minimized: boolean) => void;
   onError: (message: string) => void;
   /** Set for a reply drawn inside its conversation: moves it to a window. */
   onPopOut?: (draft: ComposeDraft) => void;
@@ -44,12 +55,15 @@ const TITLES: Record<ComposeDraft['mode'], string> = {
 export function Composer({
   draft,
   accounts,
+  signatures,
   saving,
+  busy,
   savedAt,
   onChange,
   onSend,
   onClose,
   onDiscard,
+  onMinimize,
   onError,
   onPopOut,
 }: ComposerProps) {
@@ -60,10 +74,13 @@ export function Composer({
     if (inline)
       section.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }, [inline]);
-  const [minimized, setMinimized] = useState(false);
+  const minimized = !inline && draft.minimized === true;
   const [maximized, setMaximized] = useState(false);
-  const [showCc, setShowCc] = useState(draft.cc.length > 0);
-  const [showBcc, setShowBcc] = useState(draft.bcc.length > 0);
+  const [showCc, setShowCc] = useState(recipientsOf(draft, 'cc').length > 0);
+  const [showBcc, setShowBcc] = useState(recipientsOf(draft, 'bcc').length > 0);
+  // The editor is seeded once; another account brings another signature.
+  const [firstAccount] = useState(draft.accountId);
+  const [asking, setAsking] = useState<string>();
   const [toolbar, setToolbar] = useState(true);
   const [dragging, setDragging] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -74,42 +91,47 @@ export function Composer({
   const update = (patch: Partial<ComposeDraft>) =>
     onChange({ ...latest.current, ...patch });
 
+  const setRecipients = (
+    kind: 'to' | 'cc' | 'bcc',
+    value: string[],
+    text: string,
+  ) =>
+    update({ [kind]: value, typed: { ...latest.current.typed, [kind]: text } });
+
   const addFiles = async (files: FileList | null) => {
-    if (!files) return;
-    const total = latest.current.attachments.reduce(
-      (n, a) => n + (a.size ?? 0),
-      0,
+    if (!files?.length) return;
+    const { added, error } = await readFiles(
+      Array.from(files),
+      latest.current.attachments,
     );
-    let running = total;
-    const added = [];
-    for (const file of Array.from(files)) {
-      running += file.size;
-      if (running > 25 * 1024 * 1024) {
-        onError('Attachments must add up to 25 MB or less.');
-        break;
-      }
-      added.push({
-        name: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        size: file.size,
-        data: await fileToBase64(file),
-      });
-    }
-    update({ attachments: [...latest.current.attachments, ...added] });
+    if (error) onError(error);
+    if (added.length)
+      update({ attachments: [...latest.current.attachments, ...added] });
   };
 
-  const recipients = [...draft.to, ...draft.cc, ...draft.bcc];
-  const invalid = recipients.filter((r) => !isEmail(r));
-  const canSend = recipients.length > 0 && invalid.length === 0;
   const trySend = () => {
+    const ready = commitTyped(latest.current);
+    const recipients = [...ready.to, ...ready.cc, ...ready.bcc];
+    const invalid = recipients.filter((r) => !isEmail(r));
+    const missing = [
+      ...(ready.subject.trim() ? [] : ['It has no subject.']),
+      ...(ready.attachments.length === 0 && mentionsAttachment(ready)
+        ? ['It mentions an attachment, but nothing is attached.']
+        : []),
+    ];
     if (invalid.length)
       onError(
         `Check the address${invalid.length > 1 ? 'es' : ''}: ${invalid.join(', ')}`,
       );
     else if (!recipients.length) onError('Add at least one recipient.');
-    else if (!draft.subject.trim() && !htmlToText(draft.html).trim())
+    else if (
+      !ready.subject.trim() &&
+      !htmlToText(ready.html).trim() &&
+      !ready.attachments.length
+    )
       onError('The message is empty.');
-    else onSend(latest.current);
+    else if (missing.length) setAsking(missing.join(' '));
+    else onSend(ready);
   };
   const title = draft.subject.trim() || TITLES[draft.mode];
 
@@ -121,6 +143,8 @@ export function Composer({
       data-maximized={maximized}
       data-dragging={dragging}
       aria-label={title}
+      aria-busy={busy !== undefined}
+      inert={busy !== undefined}
       onDragOver={(event) => {
         if (event.dataTransfer.types.includes('Files')) {
           event.preventDefault();
@@ -132,12 +156,19 @@ export function Composer({
           setDragging(false);
       }}
       onDrop={(event) => {
-        event.preventDefault();
         setDragging(false);
+        // Dragged text goes where it is dropped.
+        if (!event.dataTransfer.types.includes('Files')) return;
+        event.preventDefault();
         void addFiles(event.dataTransfer.files);
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && !event.defaultPrevented) {
+        // Dialogs opened from here report their keys here too.
+        if (!event.currentTarget.contains(event.target as Node)) return;
+        if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+          event.preventDefault();
+          if (!event.repeat) trySend();
+        } else if (event.key === 'Escape' && !event.defaultPrevented) {
           event.stopPropagation();
           onClose(latest.current);
         }
@@ -145,11 +176,17 @@ export function Composer({
     >
       <header
         className="composer__header"
-        onClick={() => minimized && setMinimized(false)}
+        onClick={() => minimized && onMinimize(draft, false)}
       >
         <strong>{title}</strong>
         <span className="composer__status">
-          {saving ? 'Saving…' : savedAt ? 'Draft saved' : ''}
+          {busy === 'sending'
+            ? 'Sending…'
+            : saving || busy
+              ? 'Saving…'
+              : savedAt
+                ? 'Draft saved'
+                : ''}
         </span>
         {onPopOut ? (
           <button
@@ -168,7 +205,7 @@ export function Composer({
               title={minimized ? 'Expand' : 'Minimize'}
               onClick={(event) => {
                 event.stopPropagation();
-                setMinimized(!minimized);
+                onMinimize(draft, !minimized);
                 setMaximized(false);
               }}
             >
@@ -181,7 +218,7 @@ export function Composer({
               onClick={(event) => {
                 event.stopPropagation();
                 setMaximized(!maximized);
-                setMinimized(false);
+                onMinimize(draft, false);
               }}
             >
               {maximized ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
@@ -208,7 +245,15 @@ export function Composer({
               <select
                 className="plain-select"
                 value={draft.accountId}
-                onChange={(event) => update({ accountId: event.target.value })}
+                onChange={(event) =>
+                  onChange(
+                    changeAccount(
+                      latest.current,
+                      event.target.value,
+                      signatures,
+                    ),
+                  )
+                }
               >
                 {accounts.map((account) => (
                   <option key={account.id} value={account.id}>
@@ -223,8 +268,12 @@ export function Composer({
           <RecipientField
             label="To"
             value={draft.to}
-            autoFocus={draft.mode === 'new' || draft.mode === 'forward'}
-            onChange={(to) => update({ to })}
+            text={draft.typed?.to ?? ''}
+            autoFocus={
+              draft.mode === 'forward' ||
+              (draft.mode === 'new' && draft.to.length === 0)
+            }
+            onChange={(value, text) => setRecipients('to', value, text)}
             trailing={
               <span className="recipient-field__toggles">
                 {!showCc && (
@@ -252,14 +301,16 @@ export function Composer({
             <RecipientField
               label="Cc"
               value={draft.cc}
-              onChange={(cc) => update({ cc })}
+              text={draft.typed?.cc ?? ''}
+              onChange={(value, text) => setRecipients('cc', value, text)}
             />
           )}
           {showBcc && (
             <RecipientField
               label="Bcc"
               value={draft.bcc}
-              onChange={(bcc) => update({ bcc })}
+              text={draft.typed?.bcc ?? ''}
+              onChange={(value, text) => setRecipients('bcc', value, text)}
             />
           )}
           <input
@@ -270,16 +321,18 @@ export function Composer({
             onChange={(event) => update({ subject: event.target.value })}
           />
           <RichEditor
+            key={draft.accountId}
             label="Message body"
             initialHtml={draft.html}
             showToolbar={toolbar}
             autoFocus={
-              draft.mode === 'reply' ||
-              draft.mode === 'all' ||
-              draft.mode === 'draft'
+              draft.accountId === firstAccount &&
+              (draft.mode === 'reply' ||
+                draft.mode === 'all' ||
+                draft.mode === 'draft' ||
+                (draft.mode === 'new' && draft.to.length > 0))
             }
             onChange={(html) => update({ html })}
-            onSubmit={trySend}
           />
           {draft.attachments.length > 0 && (
             <ul className="composer__attachments">
@@ -309,7 +362,6 @@ export function Composer({
             <button
               type="button"
               className="filled-button send-button"
-              disabled={!canSend}
               onClick={trySend}
               title="Send (Ctrl+Enter)"
             >
@@ -360,6 +412,19 @@ export function Composer({
             <div className="composer__drop">Drop files to attach</div>
           )}
         </div>
+      )}
+      {asking && (
+        <ConfirmDialog
+          title="Send anyway?"
+          message={asking}
+          confirm="Send anyway"
+          cancel="Keep writing"
+          onCancel={() => setAsking(undefined)}
+          onConfirm={() => {
+            setAsking(undefined);
+            onSend(commitTyped(latest.current));
+          }}
+        />
       )}
     </section>
   );

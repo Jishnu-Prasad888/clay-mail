@@ -96,6 +96,16 @@ export type Thread = {
   subject: string;
   messages: readonly Message[];
   labelIds: readonly string[];
+  /** Why content that is missing couldn't be downloaded. */
+  error?: string;
+};
+
+export type SearchPage = {
+  threads: readonly ThreadSummary[];
+  /** Gmail has more results than were asked for. */
+  more: boolean;
+  /** Accounts searched only in the mail stored here, and why. */
+  local: readonly { accountId: string; message: string }[];
 };
 
 export type ThreadRef = { accountId: string; threadId: string };
@@ -107,6 +117,11 @@ export type AttachmentInput = {
   data?: string;
   path?: string;
   size?: number;
+  // An attachment of a received message or draft, when forwarding or
+  // reopening a draft.
+  accountId?: string;
+  messageId?: string;
+  attachmentId?: string;
 };
 
 export type ComposeInput = {
@@ -233,6 +248,10 @@ export type CLIInfo = {
   installPath: string;
   installed: boolean;
   onPath: boolean;
+  /** The link at installPath points to a file that is gone. */
+  broken: boolean;
+  /** installPath holds a file Clay Mail didn't put there. */
+  blocked: boolean;
   database: string;
 };
 
@@ -241,7 +260,9 @@ export type OpenTarget =
   | { kind: 'message'; accountId: string; threadId: string }
   | { kind: 'inbox'; accountId?: string }
   | { kind: 'queue'; id?: string }
-  | { kind: 'drafts' };
+  | { kind: 'drafts' }
+  /** A mailto link is waiting: see launchLink. */
+  | { kind: 'compose' };
 
 export type AppEvents = {
   'sync-state-changed': SyncState;
@@ -256,7 +277,12 @@ export type IpcClient = {
   bootstrap: () => Promise<AppSnapshot>;
   listThreads: (query: ThreadQuery) => Promise<ThreadPage>;
   loadOlder: (accountId: string, labelId: string) => Promise<boolean>;
-  search: (accountId: string, query: string) => Promise<ThreadSummary[]>;
+  /** Finds up to limit messages an account. */
+  search: (
+    accountId: string,
+    query: string,
+    limit: number,
+  ) => Promise<SearchPage>;
   getThread: (accountId: string, threadId: string) => Promise<Thread>;
   contacts: (query: string) => Promise<Address[]>;
   modifyThreads: (
@@ -272,7 +298,11 @@ export type IpcClient = {
   starThread: (thread: ThreadRef, starred: boolean) => Promise<void>;
   trashThreads: (threads: readonly ThreadRef[]) => Promise<number>;
   untrashThreads: (threads: readonly ThreadRef[]) => Promise<number>;
-  deleteForever: (threads: readonly ThreadRef[]) => Promise<void>;
+  /** Deletes what the conversations have in Trash or Spam ('' for both). */
+  deleteForever: (
+    threads: readonly ThreadRef[],
+    labelId: string,
+  ) => Promise<void>;
   undo: (token: number) => Promise<void>;
   send: (input: ComposeInput) => Promise<number>;
   saveDraft: (input: ComposeInput) => Promise<string>;
@@ -285,9 +315,15 @@ export type IpcClient = {
   ) => Promise<string>;
   openPath: (path: string) => Promise<void>;
   listQueue: (statuses: readonly QueueStatus[]) => Promise<QueueItem[]>;
-  approveQueueItem: (id: string) => Promise<number>;
+  /** Sends the given revision; refused when the agent changed it since. */
+  approveQueueItem: (id: string, revision: number) => Promise<number>;
+  openQueueAttachment: (id: string, path: string) => Promise<void>;
   rejectQueueItem: (id: string, feedback: string) => Promise<QueueItem>;
-  updateQueueItem: (id: string, input: QueueInput) => Promise<QueueItem>;
+  updateQueueItem: (
+    id: string,
+    revision: number,
+    input: QueueInput,
+  ) => Promise<QueueItem>;
   requeueItem: (id: string) => Promise<QueueItem>;
   discardQueueItem: (id: string) => Promise<QueueItem>;
   restoreQueueItem: (id: string) => Promise<QueueItem>;
@@ -306,7 +342,11 @@ export type IpcClient = {
   importOAuthClientFile: (contents: string) => Promise<OAuthConfiguration>;
   cliInfo: () => Promise<CLIInfo>;
   installCli: () => Promise<CLIInfo>;
+  cacheSize: () => Promise<number>;
+  clearCache: () => Promise<void>;
   openUrl: (url: string) => Promise<void>;
+  /** The mailto link the app was opened with, once. */
+  launchLink: () => Promise<string>;
   appVersion: () => Promise<string>;
   on: <K extends keyof AppEvents>(
     name: K,

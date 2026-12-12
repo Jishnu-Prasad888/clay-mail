@@ -855,8 +855,15 @@ textarea.filled-input {
   background: var(--warn-container);
   color: var(--text);
 }
-.banner span {
+.banner > span {
   flex: 1;
+}
+.banner small {
+  display: block;
+  color: var(--text-2);
+}
+.banner small .link-button {
+  display: inline-flex;
 }
 
 /* ---- Sidebar ------------------------------------------------------------- */
@@ -882,6 +889,7 @@ textarea.filled-input {
   align-items: center;
   gap: 12px;
   align-self: flex-start;
+  flex: none;
   height: 56px;
   margin: 8px 0 16px 0;
   padding: 0 16px 0 14px;
@@ -1240,11 +1248,19 @@ textarea.filled-input {
 }
 
 /* ---- Snackbar and drop ----------------------------------------------------- */
-.snackbar {
+.snackbars {
   position: fixed;
   z-index: 400;
   bottom: 24px;
   left: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  pointer-events: none;
+}
+.snackbar {
+  pointer-events: auto;
   display: flex;
   align-items: center;
   gap: 4px;

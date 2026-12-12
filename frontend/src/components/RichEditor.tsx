@@ -10,7 +10,7 @@ import {
   RemoveFormatting,
   Underline,
 } from 'lucide-react';
-import { sanitizeHtml } from '../lib/sanitize';
+import { sanitizeDraft } from '../lib/sanitize';
 import { escapeHtml } from '../lib/text';
 
 type RichEditorProps = {
@@ -18,7 +18,6 @@ type RichEditorProps = {
   label: string;
   showToolbar: boolean;
   onChange: (html: string) => void;
-  onSubmit?: () => void;
   autoFocus?: boolean;
 };
 
@@ -46,7 +45,6 @@ export function RichEditor({
   label,
   showToolbar,
   onChange,
-  onSubmit,
   autoFocus,
 }: RichEditorProps) {
   const ref = useRef<HTMLDivElement>(null);
@@ -56,7 +54,7 @@ export function RichEditor({
     if (!el || seeded.current) return;
     seeded.current = true;
     // Seeds can hold quoted mail from others; never trust them here.
-    el.innerHTML = sanitizeHtml(initialHtml);
+    el.innerHTML = sanitizeDraft(initialHtml);
     if (autoFocus) {
       el.focus();
       // Put the caret at the very start, above any quote or signature.
@@ -120,12 +118,6 @@ export function RichEditor({
         aria-label={label}
         suppressContentEditableWarning
         onInput={(event) => onChange(event.currentTarget.innerHTML)}
-        onKeyDown={(event) => {
-          if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-            event.preventDefault();
-            onSubmit?.();
-          }
-        }}
         onPaste={(event) => {
           // Paste as plain text unless it's simple, to keep styles sane.
           const html = event.clipboardData.getData('text/html');

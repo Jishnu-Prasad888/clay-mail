@@ -13,7 +13,7 @@ import {
   Users,
   type LucideIcon,
 } from 'lucide-react';
-import type { Label } from '../domain';
+import type { Account, Label } from '../domain';
 
 export const ALL_MAIL = 'ALL';
 export const QUEUE = 'QUEUE';
@@ -43,10 +43,17 @@ const SYSTEM_NAMES: Record<string, string> = {
   CHAT: 'Chat',
 };
 
-export function labelName(id: string, labels: readonly Label[]): string {
+/** Label ids are only unique within an account. */
+export function labelName(
+  id: string,
+  labels: readonly Label[],
+  accountId: string,
+): string {
   if (id === QUEUE) return 'Approval queue';
   if (SYSTEM_NAMES[id]) return SYSTEM_NAMES[id];
-  return labels.find((l) => l.id === id)?.name ?? id;
+  return (
+    labels.find((l) => l.id === id && l.accountId === accountId)?.name ?? id
+  );
 }
 
 /** Labels worth showing as chips on a row or thread. */
@@ -84,17 +91,31 @@ export function labelCount(
   return { unread, total };
 }
 
-/** User labels, merged by name across accounts. */
+/**
+ * User labels of the accounts in view, by name. Labels of different accounts
+ * with the same name stay apart, marked with their account.
+ */
 export function userLabels(
   labels: readonly Label[],
+  accounts: readonly Account[],
   accountId: string,
-): Label[] {
-  const seen = new Map<string, Label>();
-  for (const l of labels) {
-    if (l.type !== 'user' || l.hidden) continue;
-    if (accountId && l.accountId !== accountId) continue;
-    const key = accountId ? l.id : l.name;
-    if (!seen.has(key)) seen.set(key, l);
-  }
-  return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name));
+): { label: Label; title: string }[] {
+  const shown = labels.filter(
+    (l) =>
+      l.type === 'user' &&
+      !l.hidden &&
+      (!accountId || l.accountId === accountId),
+  );
+  return shown
+    .map((label) => {
+      const shared = shown.some(
+        (l) => l.name === label.name && l.accountId !== label.accountId,
+      );
+      const email = accounts.find((a) => a.id === label.accountId)?.email;
+      return {
+        label,
+        title: shared && email ? `${label.name} (${email})` : label.name,
+      };
+    })
+    .sort((a, b) => a.title.localeCompare(b.title));
 }

@@ -74,6 +74,11 @@ export function SetupSteps() {
           Under Audience → Test users, add every Google account you’ll sign in
           with.
         </p>
+        <p>
+          While the app is in testing, Google ends each sign-in after 7 days and
+          you reconnect once a week. To avoid that, click <em>Publish app</em>{' '}
+          on the same page. You don’t need to have it verified for your own use.
+        </p>
         <CloudLink href={cloudLinks.audience}>Open Audience</CloudLink>
       </li>
       <li>
@@ -639,6 +644,18 @@ export function ReauthBanner({
         {expired.length === 1
           ? `Google access for ${expired[0].email} has expired. Its mail won’t sync until you reconnect.`
           : `Google access for ${String(expired.length)} accounts has expired.`}
+        <small>
+          Happens every week? Google does that while your Cloud app is in
+          testing.{' '}
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => void ipc.openUrl(cloudLinks.audience)}
+          >
+            Publish the app <ExternalLink size={12} aria-hidden="true" />
+          </button>{' '}
+          to stay signed in.
+        </small>
       </span>
       <button
         type="button"

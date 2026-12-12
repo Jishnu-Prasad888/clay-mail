@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"slices"
 	"testing"
 	"time"
@@ -143,7 +144,7 @@ func TestQueueTransitions(t *testing.T) {
 	if _, err := s.TransitionQueue(item.ID, QueueTransition{To: model.QueueRejected, From: []string{model.QueuePending}}); err == nil {
 		t.Fatal("rejecting a sending item must fail")
 	}
-	if _, err := s.UpdateQueueContent(item.ID, in, "me@example.com", model.QueuePending, model.QueueRejected); err == nil {
+	if _, err := s.UpdateQueueContent(item.ID, in, "me@example.com", QueueEdit{}); err == nil {
 		t.Fatal("editing a sending item must fail")
 	}
 	counts, _ := s.QueueCounts()
@@ -255,5 +256,269 @@ func TestThreadsOrderByTheDateShown(t *testing.T) {
 	}
 	if len(page.Threads) != 2 || page.Threads[0].ThreadID != "old" || page.Threads[0].Date < page.Threads[1].Date {
 		t.Fatalf("not newest first: %+v", page.Threads)
+	}
+}
+
+func put(t *testing.T, s *Store, m model.Message, date int64) {
+	t.Helper()
+	if err := s.UpsertMessage(m, date); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSyncKeepsChangesStillToUpload(t *testing.T) {
+	s := newStore(t)
+	m, d := msg("m1", "t1", 1, "INBOX", "UNREAD")
+	put(t, s, m, d)
+	if _, err := s.ModifyLabels("a1", []string{"m1"}, nil, []string{"INBOX"}); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := s.Enqueue(Mutation{AccountID: "a1", Op: "modify", Payload: model.JSON{"ids": []string{"m1"}, "add": []string{}, "remove": []string{"INBOX"}}}, 0)
+	labels := func() []string { m, _ := s.Message("a1", "m1"); slices.Sort(m.LabelIDs); return m.LabelIDs }
+	// The server doesn't know about the archiving yet.
+	if err := s.SetMessageLabels("a1", "m1", []string{"INBOX", "STARRED"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := labels(); !slices.Equal(got, []string{"STARRED"}) {
+		t.Fatalf("labels %v", got)
+	}
+	put(t, s, m, d)
+	if got := labels(); !slices.Equal(got, []string{"UNREAD"}) {
+		t.Fatalf("after a full refresh %v", got)
+	}
+	_ = s.MutationDone(id)
+	put(t, s, m, d)
+	if got := labels(); !slices.Equal(got, []string{"INBOX", "UNREAD"}) {
+		t.Fatalf("once uploaded the server decides: %v", got)
+	}
+}
+
+func TestMutationsKeepTheirOrderPerMessage(t *testing.T) {
+	s := newStore(t)
+	add := func(ids ...string) int64 {
+		id, err := s.Enqueue(Mutation{AccountID: "a1", Op: "modify", Payload: model.JSON{"ids": ids}}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first, _, other := add("m1", "m2"), add("m2"), add("m3")
+	if err := s.MutationRetry(first, "busy", time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	due, err := s.DueMutations(10)
+	if err != nil || len(due) != 1 || due[0].ID != other {
+		t.Fatalf("due %+v %v", due, err)
+	}
+}
+
+func TestTrashedMailLeavesTheInboxCount(t *testing.T) {
+	s := newStore(t)
+	for _, id := range []string{"m1", "m2"} {
+		m, d := msg(id, id, 1, "INBOX")
+		put(t, s, m, d)
+	}
+	if _, err := s.ModifyLabels("a1", []string{"m1"}, []string{"TRASH"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.ListThreads(model.ThreadQuery{LabelID: "INBOX"}, nil)
+	if err != nil || page.Total != 1 || len(page.Threads) != 1 {
+		t.Fatalf("%+v %v", page, err)
+	}
+}
+
+func TestUnreadCountsConversations(t *testing.T) {
+	s := newStore(t)
+	_ = s.ReplaceLabels("a1", []model.Label{{ID: "INBOX", Name: "INBOX", Type: "system", Unread: 1, Total: 1}})
+	for _, id := range []string{"m1", "m2"} {
+		m, d := msg(id, "t1", 1, "INBOX", "UNREAD")
+		put(t, s, m, d)
+	}
+	unread := func() int { l, _ := s.Labels(); return l[0].Unread }
+	_, _ = s.ModifyLabels("a1", []string{"m1"}, nil, []string{"UNREAD"})
+	if unread() != 1 {
+		t.Fatalf("one message is still unread, count %d", unread())
+	}
+	_, _ = s.ModifyLabels("a1", []string{"m2"}, nil, []string{"UNREAD"})
+	if unread() != 0 {
+		t.Fatalf("count %d", unread())
+	}
+}
+
+func TestContacts(t *testing.T) {
+	s := newStore(t)
+	if err := s.UpsertAccount(model.Account{ID: "a2", Email: "other@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	spam, d := msg("spammer", "t1", 1, "SPAM")
+	put(t, s, spam, d)
+	good, d := msg("good_one", "t2", 1, "INBOX")
+	put(t, s, good, d)
+	put(t, s, good, d) // fetched again
+	plain, d := msg("goodXone", "t3", 1, "INBOX")
+	plain.AccountID = "a2"
+	put(t, s, plain, d)
+	got, err := s.Contacts("", 10)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("contacts %+v %v", got, err)
+	}
+	var score int
+	_ = s.db.QueryRow("SELECT score FROM contacts WHERE email LIKE 'good\\_one%' ESCAPE '\\'").Scan(&score)
+	if score != 1 {
+		t.Fatalf("score %d after a refetch", score)
+	}
+	if got, _ = s.Contacts("d_o", 10); len(got) != 1 {
+		t.Fatalf("_ must be literal: %+v", got)
+	}
+	_ = s.RemoveAccount("a2")
+	if got, _ = s.Contacts("", 10); len(got) != 1 {
+		t.Fatalf("contacts of a removed account stay: %+v", got)
+	}
+}
+
+func TestSearchLocal(t *testing.T) {
+	s := newStore(t)
+	html, d := msg("m1", "t1", 1, "INBOX")
+	put(t, s, html, d)
+	if err := s.SaveBody("a1", "m1", "<style>.x{}</style><p>Your <b>boarding</b> pass</p>", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	trashed, d := msg("m2", "t2", 2, "TRASH")
+	put(t, s, trashed, d)
+	for query, want := range map[string]string{
+		"boarding pass": "t1", `"boarding pass"`: "t1", "from:m1@example.org": "t1", "from:boarding": "", "in:trash": "t2", "subject:t2": "",
+		"in:trash subject:t2": "t2", "100%": "",
+	} {
+		got, err := s.SearchLocal("", query, 10, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := ""
+		for _, r := range got {
+			id += r.ThreadID
+		}
+		if id != want {
+			t.Errorf("%s: %q, want %q", query, id, want)
+		}
+	}
+	// The content can go; search still finds it.
+	if n, _ := s.CacheSize(); n == 0 {
+		t.Fatal("cache size")
+	}
+	if err := s.ClearBodies(); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.CacheSize(); n != 0 {
+		t.Fatalf("%d bytes left", n)
+	}
+	if got, _ := s.SearchLocal("", "boarding", 10, nil); len(got) != 1 {
+		t.Fatal("search lost the text of cleared content")
+	}
+}
+
+func TestTrimBodiesDropsTheOldest(t *testing.T) {
+	s := newStore(t)
+	for i, id := range []string{"m1", "m2", "m3"} {
+		m, d := msg(id, id, i, "INBOX")
+		put(t, s, m, d)
+		if err := s.SaveBody("a1", id, "0123456789", "", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.TrimBodies(20); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"m1": false, "m2": true, "m3": true} {
+		if m, _ := s.Message("a1", id); m.BodyLoaded != want {
+			t.Errorf("%s loaded: %v", id, m.BodyLoaded)
+		}
+	}
+}
+
+func TestQueueRevisions(t *testing.T) {
+	s := newStore(t)
+	in := model.QueueInput{AccountID: "a1", To: []string{"x@example.org"}, Subject: "Hi", BodyText: "Hello", ThreadID: "t1", InReplyTo: "<a>"}
+	item, err := s.CreateQueueItem("", in, "me@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.To = []string{"someone.else@example.org"}
+	if _, err := s.UpdateQueueContent(item.ID, in, "me@example.com", QueueEdit{Resubmit: true}); err != nil {
+		t.Fatal(err)
+	}
+	approve := QueueTransition{To: model.QueueSending, From: []string{model.QueuePending}, Revision: item.Revision}
+	if _, err := s.TransitionQueue(item.ID, approve); err != ErrRevised {
+		t.Fatalf("approving an old version: %v", err)
+	}
+	if _, err := s.UpdateQueueContent(item.ID, in, "me@example.com", QueueEdit{Revision: item.Revision}); err != ErrRevised {
+		t.Fatalf("saving over a newer version: %v", err)
+	}
+	in.AccountID = "a2"
+	moved, err := s.UpdateQueueContent(item.ID, in, "other@example.com", QueueEdit{Revision: 2})
+	if err != nil || moved.ThreadID != "" || moved.InReplyTo != "" {
+		t.Fatalf("another account can't keep the conversation: %+v %v", moved, err)
+	}
+}
+
+func TestRecoverSending(t *testing.T) {
+	s := newStore(t)
+	in := model.QueueInput{AccountID: "a1", To: []string{"x@example.org"}, Subject: "Hi", BodyText: "Hello"}
+	lost, _ := s.CreateQueueItem("", in, "me@example.com")
+	waiting, _ := s.CreateQueueItem("", in, "me@example.com")
+	for _, id := range []string{lost.ID, waiting.ID} {
+		if _, err := s.TransitionQueue(id, QueueTransition{To: model.QueueSending}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, _ = s.Enqueue(Mutation{AccountID: "a1", Op: "send", Payload: model.JSON{"queueId": waiting.ID}}, time.Hour)
+	if n, err := s.RecoverSending(); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	lost, _ = s.QueueItem(lost.ID)
+	waiting, _ = s.QueueItem(waiting.ID)
+	if lost.Status != model.QueuePending || lost.Error == "" || waiting.Status != model.QueueSending {
+		t.Fatalf("%+v %+v", lost, waiting)
+	}
+}
+
+// An existing database keeps its mail, and gets contacts and a search index
+// for mail that only has HTML.
+func TestMigrateToVersion3(t *testing.T) {
+	path := t.TempDir() + "/mail.sqlite3"
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"migrations/0001_initial.sql", "migrations/0002_mutation_state.sql"} {
+		body, err := migrations.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`PRAGMA user_version=2;
+		INSERT INTO accounts(id,email,created_at) VALUES('a1','me@example.com','');
+		INSERT INTO contacts(email,name,score) VALUES('gone@example.org','',5);
+		INSERT INTO messages(account_id,id,thread_id,internal_date,summary_json,search_text,body_loaded,body_html) VALUES
+			('a1','m1','t1',1,'{"threadId":"t1","from":{"name":"Ana","email":"Ana@example.org"}}','ana',1,'<p>Invoice attached</p>'),
+			('a1','m2','t2',2,'{"from":{"name":"Spam","email":"spam@example.org"}}','spam',0,''),
+			('a1','m3','t3',3,'{"from":{"email":"me@example.com"},"to":[{"name":"Bo","email":"bo@example.org"}]}','bo',0,'');
+		INSERT INTO message_labels(account_id,message_id,label_id) VALUES('a1','m1','INBOX'),('a1','m2','SPAM'),('a1','m3','SENT')`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	got, err := s.Contacts("", 10)
+	if err != nil || len(got) != 2 || got[0].Email != "bo@example.org" || got[1].Email != "ana@example.org" {
+		t.Fatalf("contacts %+v %v", got, err)
+	}
+	if found, _ := s.SearchLocal("", "invoice", 10, nil); len(found) != 1 {
+		t.Fatal("HTML mail should be searchable")
 	}
 }

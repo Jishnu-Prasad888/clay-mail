@@ -43,6 +43,10 @@ func QueueAttachments(dir, queueID string) string {
 	return filepath.Join(dir, "queue-attachments", queueID)
 }
 
+// ComposeAttachments keeps files of forwarded mail and reopened drafts while
+// they are being written. It is emptied at launch.
+func ComposeAttachments(dir string) string { return filepath.Join(dir, "compose-attachments") }
+
 // Downloads is the user's download folder.
 func Downloads() string {
 	if d := os.Getenv("XDG_DOWNLOAD_DIR"); d != "" {
