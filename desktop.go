@@ -113,6 +113,10 @@ func (d *Desktop) SetRunInBackground(enabled bool) {
 }
 
 func (d *Desktop) SetAutostart(enabled bool) error {
+	// Wails would register the program inside the AppImage.
+	if file := appImage(); file != "" {
+		return setAppImageAutostart(file, enabled)
+	}
 	if !enabled {
 		return d.app.Autostart.Disable()
 	}
@@ -122,9 +126,16 @@ func (d *Desktop) SetAutostart(enabled bool) error {
 	})
 }
 
+func (d *Desktop) autostartEnabled() (bool, error) {
+	if file := appImage(); file != "" {
+		return appImageAutostart(file)
+	}
+	return d.app.Autostart.IsEnabled()
+}
+
 // reconcileAutostart makes the OS registration match the stored preference.
 func (d *Desktop) reconcileAutostart(want bool) {
-	enabled, err := d.app.Autostart.IsEnabled()
+	enabled, err := d.autostartEnabled()
 	if err != nil {
 		log.Printf("could not inspect start-at-sign-in registration: %v", err)
 		return

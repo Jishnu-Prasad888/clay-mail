@@ -1222,10 +1222,6 @@ func (s *MailService) CLIInfo() model.CLIInfo {
 	return info
 }
 
-// inAppImage says whether the app runs from an AppImage. Those are mounted at
-// another path each time, so a link to a file inside would soon point nowhere.
-func inAppImage() bool { return runtime.GOOS == "linux" && os.Getenv("APPIMAGE") != "" }
-
 // cliCopyFile remembers the checksum of the CLI copied out of an AppImage, to
 // tell that copy from somebody else's file when it has to be replaced.
 func (s *MailService) cliCopyFile() string { return filepath.Join(s.dataDir, "cli-copy") }
@@ -1283,7 +1279,7 @@ func (s *MailService) InstallCLI() (model.CLIInfo, error) {
 		return info, err
 	}
 	install := os.Symlink
-	if inAppImage() {
+	if appImage() != "" {
 		install = s.copyCLI
 	}
 	if err := install(info.Path, info.InstallPath); err != nil {
