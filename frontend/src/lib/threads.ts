@@ -4,12 +4,12 @@ export const threadKey = (t: { accountId: string; threadId: string }) =>
   `${t.accountId}/${t.threadId}`;
 
 const ACCOUNT_COLORS = [
-  '#1a73e8',
-  '#e37400',
-  '#188038',
-  '#9334e6',
-  '#d93025',
-  '#007b83',
+  '#4085f5',
+  '#f0883e',
+  '#4dba78',
+  '#9085f0',
+  '#2fb5b0',
+  '#e8626a',
 ];
 
 export function accountColor(accounts: readonly Account[], id: string): string {

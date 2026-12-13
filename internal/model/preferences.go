@@ -9,7 +9,10 @@ import (
 
 // PreferencesVersion is bumped when a default changes for existing installs;
 // see Migrate.
-const PreferencesVersion = 3
+const PreferencesVersion = 4
+
+// oldAccent was the default before version 4.
+const oldAccent = "#0b57d0"
 
 type Preferences struct {
 	Version        int    `json:"version"`
@@ -46,7 +49,7 @@ func DefaultPreferences() Preferences {
 		GoogleClientID:       strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
 		Theme:                "system",
 		SurfaceColor:         "#f8fafd",
-		AccentColor:          "#0b57d0",
+		AccentColor:          "#4085f5",
 		Density:              "comfortable",
 		ReadingPane:          "right",
 		RunInBackground:      true,
@@ -64,11 +67,15 @@ func DefaultPreferences() Preferences {
 
 // Migrate brings preferences saved by an older version up to date. Version 3
 // asks before images load and scripts run, and remembers the answer for each
-// sender; version 2 allowed both for everybody.
+// sender; version 2 allowed both for everybody. Version 4 has a new look with
+// another default accent.
 func (p *Preferences) Migrate() {
 	if p.Version < 3 {
 		p.LoadRemoteImages = false
 		p.RunMailScripts = false
+	}
+	if p.Version < 4 && strings.EqualFold(p.AccentColor, oldAccent) {
+		p.AccentColor = DefaultPreferences().AccentColor
 	}
 	p.Version = PreferencesVersion
 }

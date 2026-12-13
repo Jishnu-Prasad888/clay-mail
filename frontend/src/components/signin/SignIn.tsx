@@ -19,6 +19,7 @@ import type { Account, OAuthConfiguration } from '../../domain';
 import { errorMessage } from '../../lib/error';
 import { ipc } from '../../lib/ipc';
 import { Dialog } from '../ui/Dialog';
+import { AgentAvatar } from '../Avatar';
 import { BrandMark } from '../BrandMark';
 import { useSignIn, type SignInState, type Stage } from './useSignIn';
 
@@ -464,6 +465,33 @@ export function SignInDialog({
   );
 }
 
+/** A draft waiting for its approval, as a picture. */
+function ApprovalScene() {
+  return (
+    <div className="onboarding__scene" aria-hidden="true">
+      <div className="scene-draft">
+        <div className="scene-draft__who">
+          <AgentAvatar size={28} />
+          <span>
+            <b>inbox-helper</b> wrote a reply
+          </span>
+        </div>
+        <strong>Re: Dinner Saturday?</strong>
+        <p>
+          Hi Maya, Saturday at 7 works for us. Please book for four. Looking
+          forward to it!
+        </p>
+        <div className="scene-draft__actions">
+          <span>
+            <Check size={15} /> Approve & send
+          </span>
+          <span>Edit</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** First run: welcome → Google Cloud client → sign in → first sync. */
 export function Onboarding({
   configuration,
@@ -498,8 +526,8 @@ export function Onboarding({
   return (
     <main className="onboarding">
       <div className="onboarding__card" data-step={step}>
-        <div className="onboarding__brand" aria-hidden="true">
-          <BrandMark large />
+        <div className="onboarding__brand">
+          <BrandMark />
         </div>
 
         {step === 'welcome' && (
@@ -624,6 +652,7 @@ export function Onboarding({
           </section>
         )}
       </div>
+      <ApprovalScene />
     </main>
   );
 }

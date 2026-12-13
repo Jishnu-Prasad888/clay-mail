@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ArchiveRestore,
   ArrowLeft,
   Bot,
   Check,
   CircleAlert,
-  Clock,
   ExternalLink,
   FileText,
   MessageSquareWarning,
@@ -14,7 +13,6 @@ import {
   RotateCcw,
   Send,
   Trash2,
-  Undo2,
   X,
 } from 'lucide-react';
 import type {
@@ -36,6 +34,7 @@ import { forwardKey, keyTaken } from '../lib/keys';
 import { htmlToText } from '../lib/text';
 import { AgentAvatar } from './Avatar';
 import { MessageBody } from './MessageBody';
+import { PageHeader } from './PageHeader';
 import { RecipientField } from './RecipientField';
 import { RichEditor } from './RichEditor';
 import type { QueueTab } from './Sidebar';
@@ -58,6 +57,8 @@ type QueuePageProps = {
   narrow?: boolean;
   onTab: (tab: QueueTab) => void;
   onSelect: (id: string | undefined) => void;
+  /** Shows at the end of the page's header. */
+  action?: ReactNode;
   onApprove: (item: QueueItem) => void;
   onReject: (item: QueueItem, feedback: string) => void;
   /** Saves edits to the given revision. Resolves to whether that worked. */
@@ -80,7 +81,7 @@ type QueuePageProps = {
 };
 
 const TABS: { id: QueueTab; label: string }[] = [
-  { id: 'pending', label: 'Awaiting approval' },
+  { id: 'pending', label: 'Waiting' },
   { id: 'rejected', label: 'Rejected' },
   { id: 'history', label: 'History' },
 ];
@@ -106,7 +107,7 @@ function EmptyQueue({ tab }: { tab: QueueTab }) {
         : 'Sent and discarded drafts show up here.';
   return (
     <div className="empty-state">
-      <Bot size={44} strokeWidth={1.3} />
+      <Bot size={28} strokeWidth={1.5} />
       <p>{text}</p>
     </div>
   );
@@ -403,7 +404,7 @@ function QueueDetail({
         </button>
       )}
       <header className="queue-detail__header">
-        <AgentAvatar size={44} />
+        <AgentAvatar size={36} />
         <div>
           <h2>{item.subject || '(no subject)'}</h2>
           <p className="muted">
@@ -880,15 +881,10 @@ export function QueuePage(props: QueuePageProps) {
 
   return (
     <div className="queue-page">
-      <header className="queue-page__header">
-        <div className="queue-page__title">
-          <Bot size={22} />
-          <h1>Approval queue</h1>
-        </div>
-        <p className="muted">
-          Mail your agents wrote with <code>claymail</code>. Nothing is sent
-          until you approve it.
-        </p>
+      <PageHeader
+        title="Approval queue"
+        detail="Mail your agents wrote. Nothing is sent until you approve it."
+      >
         <div className="queue-tabs" role="tablist" aria-label="Queue piles">
           {TABS.map(({ id, label }) => {
             const count =
@@ -905,13 +901,6 @@ export function QueuePage(props: QueuePageProps) {
                 aria-selected={tab === id}
                 onClick={() => onTab(id)}
               >
-                {id === 'pending' ? (
-                  <Clock size={16} />
-                ) : id === 'rejected' ? (
-                  <Undo2 size={16} />
-                ) : (
-                  <Check size={16} />
-                )}
                 {label}
                 {count > 0 && (
                   <span className="queue-tabs__count">{count}</span>
@@ -920,7 +909,8 @@ export function QueuePage(props: QueuePageProps) {
             );
           })}
         </div>
-      </header>
+        {props.action}
+      </PageHeader>
       {loading && <div className="loading-bar loading-bar--top" />}
       <div className="queue-layout" data-narrow={narrow}>
         <ul
@@ -967,7 +957,7 @@ export function QueuePage(props: QueuePageProps) {
             >
               <div className="queue-row__top">
                 <span className="queue-row__agent">
-                  <Bot size={14} /> {item.agent || 'agent'}
+                  <Bot size={13} /> {item.agent || 'agent'}
                 </span>
                 {tab === 'history' && (
                   <span

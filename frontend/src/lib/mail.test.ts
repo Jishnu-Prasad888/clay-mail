@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { Account, Message } from '../domain';
 import { replyDraft } from './compose';
 import { buildEmailDoc, fixedViewport, lightOnly } from './emailDoc';
+import { dateGroup } from './format';
 import { visibleLabelIds } from './labels';
+import { findPlaces, places } from './places';
 import { sanitizeHtml } from './sanitize';
 import { htmlToText, textToHtml } from './text';
 
@@ -378,4 +380,58 @@ it('says so when images from stylesheets or srcset are held back', () => {
     blocked('<style>.a{background:url(data:image/png;base64,AA)}</style><p>'),
   ).toBe(false);
   expect(blocked('<img src="data:image/png;base64,AA//BB">')).toBe(false);
+});
+
+describe('dateGroup', () => {
+  it('names the stretch of time a mail is from', () => {
+    const now = new Date(2026, 11, 13, 9);
+    const at = (...parts: [number, number, number, number?]) =>
+      dateGroup(new Date(...parts).toISOString(), now);
+    expect(at(2026, 11, 13, 1)).toBe('Today');
+    expect(at(2026, 11, 14, 1)).toBe('Today'); // a clock that runs ahead
+    expect(at(2026, 11, 12, 23)).toBe('Yesterday');
+    expect(at(2026, 11, 7)).toBe('Last 7 days');
+    expect(at(2026, 11, 6)).toBe('Earlier this month');
+    expect(at(2026, 5, 6)).toBe(
+      new Date(2026, 5, 6).toLocaleDateString(undefined, { month: 'long' }),
+    );
+    expect(at(2024, 5, 6)).toBe('2024');
+    expect(dateGroup('')).toBe('');
+  });
+});
+
+describe('findPlaces', () => {
+  const label = (id: string, name: string, accountId = 'a1') => ({
+    id,
+    name,
+    accountId,
+    type: 'user' as const,
+    hidden: false,
+    unread: 0,
+    total: 0,
+  });
+  const all = places([me], [label('L1', 'Projects/Atlas')], '');
+  const names = (typed: string) => findPlaces(all, typed).map((p) => p.name);
+
+  it('finds folders, labels and settings by the start of a word', () => {
+    expect(names('atl')).toEqual(['Projects/Atlas']);
+    expect(names('inb')).toEqual(['Inbox']);
+    expect(names('lantic')).toEqual([]);
+    expect(names('dark')).toEqual(['Appearance']);
+    expect(names('settings app')).toEqual(['Appearance']);
+  });
+
+  it('puts names before other words, and finds nothing for nothing', () => {
+    expect(names('s')[0]).toBe('Starred');
+    expect(names(' ')).toEqual([]);
+  });
+
+  it('lists every inbox when there are several accounts', () => {
+    const two = places([me, { ...me, id: 'a2', email: 'x@y.z' }], [], 'a2');
+    expect(findPlaces(two, 'inbox').map((p) => p.name)).toEqual([
+      'All inboxes',
+      'sam@example.com',
+      'x@y.z',
+    ]);
+  });
 });

@@ -29,6 +29,23 @@ export function listDate(iso: string, now = new Date()): string {
   });
 }
 
+/** The stretch of time a list date falls in, such as Yesterday or June. */
+export function dateGroup(iso: string, now = new Date()): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const midnight = (d: Date) =>
+    new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  // Rounded, as days around a clock change aren't 24 hours long.
+  const days = Math.round((midnight(now) - midnight(date)) / 86_400_000);
+  if (days <= 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  if (days < 7) return 'Last 7 days';
+  if (date.getFullYear() !== now.getFullYear())
+    return String(date.getFullYear());
+  if (date.getMonth() === now.getMonth()) return 'Earlier this month';
+  return date.toLocaleDateString(undefined, { month: 'long' });
+}
+
 /** Full date for a message header, with how long ago it was. */
 export function fullDate(iso: string, now = new Date()): string {
   const date = new Date(iso);
@@ -157,24 +174,6 @@ export function isEmail(value: string): boolean {
 }
 
 /** Deterministic avatar color for a sender. */
-export function avatarColor(seed: string): string {
-  const colors = [
-    '#1a73e8',
-    '#e8710a',
-    '#188038',
-    '#d93025',
-    '#9334e6',
-    '#007b83',
-    '#c5221f',
-    '#3c4043',
-    '#b06000',
-    '#185abc',
-  ];
-  let hash = 0;
-  for (const char of seed) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
-  return colors[hash % colors.length];
-}
-
 export function plural(count: number, word: string): string {
   return `${String(count)} ${word}${count === 1 ? '' : 's'}`;
 }

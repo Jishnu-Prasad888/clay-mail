@@ -24,7 +24,7 @@ export const demoPreferences: Preferences = {
   googleClientId: 'demo.apps.googleusercontent.com',
   theme: 'system',
   surfaceColor: '#f8fafd',
-  accentColor: '#0b57d0',
+  accentColor: '#4085f5',
   density: 'comfortable',
   readingPane: 'right',
   autostart: false,

@@ -3,8 +3,8 @@ import {
   Bot,
   ChevronDown,
   Inbox,
-  Pencil,
-  Tag,
+  Keyboard,
+  Settings,
   Undo2,
   type LucideIcon,
 } from 'lucide-react';
@@ -28,8 +28,8 @@ type SidebarProps = {
   accounts: readonly Account[];
   labels: readonly Label[];
   queue: QueueCounts;
-  onCompose: () => void;
   onView: (view: View) => void;
+  onShortcuts: () => void;
 };
 
 function NavItem({
@@ -68,14 +68,11 @@ function NavItem({
       >
         {leading ??
           (color ? (
-            <Tag
-              size={18}
-              className="nav-item__icon"
-              style={{ color }}
-              fill={color}
-            />
+            <span className="nav-item__icon">
+              <span className="label-dot" style={{ background: color }} />
+            </span>
           ) : (
-            Icon && <Icon size={18} className="nav-item__icon" />
+            Icon && <Icon size={16} className="nav-item__icon" />
           ))}
         <span className="nav-item__label">{label}</span>
         {count ? (
@@ -95,8 +92,8 @@ export function Sidebar({
   accounts,
   labels,
   queue,
-  onCompose,
   onView,
+  onShortcuts,
 }: SidebarProps) {
   const [more, setMore] = useState(false);
   const mailView = view.page === 'mail' ? view : undefined;
@@ -113,24 +110,11 @@ export function Sidebar({
   );
 
   return (
-    <aside
-      className="sidebar mail-sidebar"
-      data-open={open}
-      aria-label="Mailboxes"
-      inert={!open}
-    >
-      <button
-        type="button"
-        className="create-button compose-button"
-        onClick={onCompose}
-      >
-        <Pencil size={22} className="create-button__plus" />
-        <span>Compose</span>
-      </button>
-
+    <aside className="sidebar" data-open={open} aria-label="Mailboxes">
       <nav className="mail-nav" aria-label="Folders">
         {accounts.length > 1 && (
           <>
+            <h3 className="mail-nav__heading">Inboxes</h3>
             <ul>
               <NavItem
                 icon={Inbox}
@@ -159,9 +143,9 @@ export function Sidebar({
                 />
               ))}
             </ul>
-            <div className="mail-nav__divider" />
           </>
         )}
+        <h3 className="mail-nav__heading">Mail</h3>
         <ul>
           {folders.map((folder) => {
             const counts = labelCount(labels, folder.id, scope);
@@ -198,7 +182,7 @@ export function Sidebar({
               onClick={() => setMore(!more)}
             >
               <ChevronDown
-                size={18}
+                size={16}
                 className="nav-item__icon"
                 data-open={more}
               />
@@ -246,6 +230,20 @@ export function Sidebar({
           </>
         )}
       </nav>
+      <ul className="sidebar__foot">
+        <NavItem
+          icon={Settings}
+          label="Settings"
+          active={view.page === 'settings'}
+          onClick={() => onView({ page: 'settings', section: 'accounts' })}
+        />
+        <NavItem
+          icon={Keyboard}
+          label="Keyboard shortcuts"
+          active={false}
+          onClick={onShortcuts}
+        />
+      </ul>
     </aside>
   );
 }

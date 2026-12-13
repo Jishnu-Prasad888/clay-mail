@@ -1,0 +1,400 @@
+/* Buttons, fields, switches and the small parts pages share. */
+
+.icon-button {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-control);
+  color: var(--muted);
+  transition:
+    background 100ms,
+    color 100ms;
+}
+.icon-button:hover:not(:disabled) {
+  background: var(--raised);
+  color: var(--text);
+}
+.icon-button:active:not(:disabled) {
+  background: var(--raised-hover);
+}
+.icon-button:disabled {
+  opacity: 0.35;
+}
+.icon-button[aria-pressed='true'] {
+  color: var(--text);
+}
+.icon-button--small {
+  width: 28px;
+  height: 28px;
+}
+.icon-button--tiny {
+  width: 18px;
+  height: 28px;
+}
+
+.filled-button,
+.outlined-button,
+.tonal-button,
+.text-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 16px;
+  font-weight: 550;
+  white-space: nowrap;
+  transition:
+    background 100ms,
+    color 100ms,
+    box-shadow 100ms;
+}
+.filled-button {
+  background: var(--strong);
+  color: var(--on-strong);
+}
+.filled-button:hover:not(:disabled) {
+  background: var(--strong-hover);
+}
+.filled-button--danger {
+  background: #d5464d;
+  color: #fff;
+}
+.filled-button--danger:hover:not(:disabled) {
+  background: #bd383f;
+}
+.filled-button--large {
+  height: 42px;
+  padding: 0 22px;
+  border-radius: 21px;
+  font-size: 14px;
+}
+.outlined-button,
+.tonal-button {
+  background: var(--raised);
+  color: var(--text);
+}
+.outlined-button:hover:not(:disabled),
+.tonal-button:hover:not(:disabled) {
+  background: var(--raised-hover);
+}
+.outlined-button--danger {
+  color: var(--danger);
+}
+.tonal-button--warn {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+.tonal-button--warn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--warn) 24%, transparent);
+}
+.text-button {
+  padding: 0 10px;
+  color: var(--text-2);
+}
+.text-button:hover:not(:disabled) {
+  background: var(--raised);
+  color: var(--text);
+}
+.text-button[data-danger='true'] {
+  color: var(--danger);
+}
+:is(.filled-button, .outlined-button, .tonal-button, .text-button):active:not(
+    :disabled
+  ) {
+  transform: scale(0.98);
+}
+:is(.filled-button, .outlined-button, .tonal-button, .text-button):disabled {
+  opacity: 0.4;
+}
+.link-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-ink);
+  text-align: left;
+}
+.link-button:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* ---- Fields -------------------------------------------------------------- */
+.filled-input,
+.outlined-field input {
+  width: 100%;
+  min-height: 36px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: var(--r-control);
+  background: var(--field);
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  transition: box-shadow 100ms;
+}
+.filled-input:focus,
+.outlined-field input:focus {
+  box-shadow: inset 0 0 0 2px var(--accent-ink);
+}
+textarea.filled-input {
+  line-height: 1.5;
+  resize: vertical;
+}
+.outlined-field {
+  display: grid;
+  gap: 6px;
+}
+.outlined-field > span {
+  color: var(--text-2);
+  font-weight: 500;
+}
+.plain-select,
+.filled-select {
+  height: 32px;
+  max-width: 100%;
+  padding: 0 30px 0 12px;
+  border: 0;
+  border-radius: 16px;
+  background: var(--raised) right 11px center / 10px no-repeat;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10' fill='none' stroke='%238b8b95' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m2 3.7 3 3 3-3'/%3E%3C/svg%3E");
+  text-overflow: ellipsis;
+  appearance: none;
+  cursor: pointer;
+}
+.plain-select {
+  padding-left: 0;
+  background-color: transparent;
+}
+.filled-select:hover {
+  background-color: var(--raised-hover);
+}
+:is(.plain-select, .filled-select):focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-ink);
+}
+/* The open list is drawn by the system, which takes these. */
+:is(.plain-select, .filled-select) option {
+  background: var(--float);
+  color: var(--text);
+}
+.form-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  color: var(--danger);
+}
+
+/* Drawn here: WebKitGTK paints native checkboxes white in the dark theme. */
+input[type='checkbox']:not(.switch) {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  border: 1.5px solid var(--faint);
+  border-radius: 5px;
+  background: transparent center / 12px no-repeat;
+  appearance: none;
+  cursor: pointer;
+}
+input[type='checkbox']:not(.switch):hover {
+  border-color: var(--text-2);
+}
+input[type='checkbox']:not(.switch):is(:checked, :indeterminate) {
+  border-color: var(--accent);
+  background-color: var(--accent);
+}
+input[type='checkbox']:not(.switch):checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.3 5 8.8 9.5 3.6'/%3E%3C/svg%3E");
+}
+input[type='checkbox']:not(.switch):indeterminate {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' stroke='white' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M3 6h6'/%3E%3C/svg%3E");
+}
+input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+.switch {
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 22px;
+  margin: 0;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+  appearance: none;
+  cursor: pointer;
+  transition: background 160ms;
+}
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 30%);
+  transition: transform 180ms var(--ease);
+}
+.switch:checked {
+  background: var(--accent);
+}
+.switch:checked::after {
+  transform: translateX(14px);
+}
+.segmented {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 17px;
+  background: var(--raised);
+}
+.segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 14px;
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.segmented button:hover {
+  color: var(--text);
+}
+.segmented button:is([aria-checked='true'], [aria-selected='true']) {
+  background: var(--float);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 14%);
+  color: var(--text);
+}
+:root[data-theme='dark']
+  .segmented
+  button:is([aria-checked='true'], [aria-selected='true']) {
+  background: #39393e;
+}
+.disclosure {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-weight: 500;
+}
+.disclosure:hover {
+  color: var(--text);
+}
+.disclosure svg {
+  transition: transform 180ms var(--ease);
+}
+.disclosure svg[data-open='false'] {
+  transform: rotate(-90deg);
+}
+
+/* ---- People, accounts and labels ------------------------------------------ */
+.avatar {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+  /* Dark on every account color, where white would be too faint. */
+  color: #0c0c0e;
+  font-weight: 650;
+  line-height: 1;
+  user-select: none;
+}
+.avatar--image {
+  object-fit: cover;
+}
+.avatar--sender {
+  background: var(--raised-hover);
+  color: var(--text-2);
+  font-weight: 600;
+}
+.avatar--agent {
+  background: color-mix(in srgb, var(--agent-mark) 20%, transparent);
+  color: var(--agent);
+}
+.avatar-stack {
+  display: flex;
+}
+.avatar-stack > * + * {
+  margin-left: -6px;
+}
+.avatar-stack > * {
+  box-shadow: 0 0 0 2px var(--raised);
+}
+.account-dot,
+.label-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.label-dot {
+  border-radius: 3px;
+}
+.label-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  max-width: 180px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.label-chip__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.label-chip .label-dot {
+  width: 7px;
+  height: 7px;
+}
+.label-chip button {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  margin-right: -3px;
+  border-radius: 4px;
+  color: var(--muted);
+}
+.label-chip button:hover {
+  background: var(--raised-hover);
+  color: var(--text);
+}
+.star-button {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-control);
+  color: var(--faint);
+}
+.star-button:hover:not(:disabled) {
+  background: var(--raised);
+  color: var(--text);
+}
+.star-button:disabled {
+  opacity: 0.35;
+}
+.star-button[data-on='true'] {
+  color: var(--star);
+}
+.draft-tag {
+  color: var(--danger);
+}

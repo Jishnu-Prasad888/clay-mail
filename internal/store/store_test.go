@@ -233,6 +233,20 @@ func TestPreferencesMigrateMailContentDefaults(t *testing.T) {
 	}
 }
 
+// The accent changes with the new look only where nobody picked one.
+func TestPreferencesMigrateAccent(t *testing.T) {
+	for saved, want := range map[string]string{"#0b57d0": model.DefaultPreferences().AccentColor, "#9334e6": "#9334e6"} {
+		s := newStore(t)
+		if _, err := s.db.Exec(`INSERT INTO preferences(id,json) VALUES(1,?)`, `{"version":3,"accentColor":"`+saved+`","loadRemoteImages":true}`); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.Preferences()
+		if err != nil || p.AccentColor != want || !p.LoadRemoteImages {
+			t.Fatalf("%s became %s (%+v, %v)", saved, p.AccentColor, p, err)
+		}
+	}
+}
+
 func TestAllowedSendersAreRemembered(t *testing.T) {
 	path := t.TempDir() + "/mail.sqlite3"
 	s, err := Open(path)

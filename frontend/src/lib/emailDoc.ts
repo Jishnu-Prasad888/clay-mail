@@ -663,8 +663,8 @@ export function buildEmailDoc(
   const csp = `default-src 'none'; script-src ${scriptSrc}; connect-src ${connectSrc}; img-src ${imgSrc}; style-src 'unsafe-inline' ${options.showImages ? 'https:' : ''}; font-src data: ${options.showImages ? 'https:' : ''}; media-src 'none'; frame-src 'none'; worker-src ${workerSrc}; form-action 'none'`;
   const frameScript = `<script nonce="${scriptNonce}">${FRAME_SCRIPT}('${token}',${String(scripts)},${String(live)},${String(NOMINAL_HEIGHT)});</script>${scripts ? `<script>${SHIM_SCRIPT}();</script>` : ''}`;
   const plainColors = options.dark
-    ? 'color:#e3e3e3;background:transparent;color-scheme:dark;'
-    : 'color:#1f1f1f;background:transparent;';
+    ? 'color:#e4e4e7;background:transparent;color-scheme:dark;'
+    : 'color:#17171a;background:transparent;';
   const html = `<!doctype html>${root}<head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">
 <meta name="color-scheme" content="${options.dark && isPlain ? 'dark' : 'light'}">
@@ -672,10 +672,10 @@ ${frameScript}
 <style>
 html,body{margin:0;padding:0}
 html{color-scheme:${options.dark && isPlain ? 'dark' : 'light'}}
-body{font:14px/1.5 'Google Sans Text',Roboto,Arial,sans-serif;overflow-wrap:anywhere;${isPlain ? plainColors : 'color:#222;background:#fff;'}}
+body{font:14px/1.55 'Inter Variable',Inter,system-ui,Roboto,Arial,sans-serif;overflow-wrap:anywhere;${isPlain ? plainColors : 'color:#222;background:#fff;'}}
 ${isPlain || designed ? '' : options.dark ? 'body{padding:16px 20px}' : 'body{padding:2px}'}
 .plain{white-space:normal;font-family:inherit}
-.plain a,a{color:${options.dark && isPlain ? '#a8c7fa' : '#0b57d0'}}
+.plain a,a{color:${options.dark && isPlain ? '#8ab4ff' : '#1f5fcc'}}
 img{max-width:100%;height:auto}
 .claymail-embed{display:inline-block;margin:8px 0;padding:10px 14px;border:1px solid #c4c7c5;border-radius:8px;background:#fff;font:500 14px/1.4 Roboto,Arial,sans-serif;text-decoration:none}
 table,div,p,section,article{max-width:100%}

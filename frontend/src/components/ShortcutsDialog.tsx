@@ -51,7 +51,7 @@ const groups: { title: string; items: [string, string][] }[] = [
   {
     title: 'Application',
     items: [
-      ['/', 'Search mail'],
+      ['/ or Ctrl+K', 'Search or jump to a page'],
       ['Shift+R', 'Sync now'],
       [',', 'Settings'],
       ['?', 'Keyboard shortcuts'],

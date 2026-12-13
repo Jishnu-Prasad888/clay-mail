@@ -33,6 +33,15 @@ func init() {
 	application.RegisterEvent[string]("tray-action")
 }
 
+// frameColour is what shows until the page has painted; see --frame in the
+// frontend's base.css.
+func frameColour(theme string) application.RGBA {
+	if theme == "light" {
+		return application.NewRGB(233, 233, 237)
+	}
+	return application.NewRGB(12, 12, 14)
+}
+
 func main() {
 	dir, db, prefs, err := openData()
 	if err != nil {
@@ -90,7 +99,7 @@ func main() {
 		MinWidth:         760,
 		MinHeight:        560,
 		Hidden:           true,
-		BackgroundColour: application.NewRGB(248, 250, 253),
+		BackgroundColour: frameColour(prefs.Theme),
 		URL:              "/",
 		Linux:            application.LinuxWindow{WebviewGpuPolicy: application.WebviewGpuPolicyOnDemand},
 	})

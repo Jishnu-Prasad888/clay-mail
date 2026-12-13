@@ -28,6 +28,7 @@ import type {
 import { errorMessage } from '../lib/error';
 import { fileSize, relativeSync } from '../lib/format';
 import { ipc } from '../lib/ipc';
+import { SETTINGS_SECTIONS } from '../lib/settingsSections';
 import { accountColor } from '../lib/threads';
 import { Avatar } from './Avatar';
 import { ConfirmDialog } from './Prompts';
@@ -51,33 +52,22 @@ type SettingsPageProps = {
   onError: (message: string) => void;
 };
 
-const SECTIONS = [
-  ['accounts', 'Accounts'],
-  ['general', 'General'],
-  ['signatures', 'Signatures'],
-  ['appearance', 'Appearance'],
-  ['notifications', 'Notifications'],
-  ['agents', 'Agents & CLI'],
-  ['sync', 'Sync & desktop'],
-  ['about', 'About'],
-] as const;
-
 const themes: readonly { value: ThemeMode; label: string; icon: typeof Sun }[] =
   [
     { value: 'light', label: 'Light', icon: Sun },
     { value: 'dark', label: 'Dark', icon: Moon },
-    { value: 'system', label: 'Device default', icon: Laptop },
+    { value: 'system', label: 'System', icon: Laptop },
   ];
 
 const ACCENTS = [
-  '#0b57d0',
-  '#1e8e3e',
-  '#d93025',
-  '#e37400',
-  '#9334e6',
-  '#007b83',
-  '#5f6368',
-];
+  ['#4085f5', 'Blue'],
+  ['#2fb5b0', 'Teal'],
+  ['#4dba78', 'Green'],
+  ['#f0883e', 'Orange'],
+  ['#e8626a', 'Red'],
+  ['#9085f0', 'Violet'],
+  ['#8b8d98', 'Gray'],
+] as const;
 
 function Section({
   id,
@@ -95,7 +85,7 @@ function Section({
       aria-labelledby={`settings-${id}-title`}
     >
       <h2 id={`settings-${id}-title`}>{title}</h2>
-      {children}
+      <div className="settings-card">{children}</div>
     </section>
   );
 }
@@ -326,7 +316,7 @@ export function SettingsPage({
   return (
     <div className="settings-page">
       <nav className="settings-nav" aria-label="Settings sections">
-        {SECTIONS.map(([id, label]) => (
+        {SETTINGS_SECTIONS.map(([id, label]) => (
           <button
             key={id}
             type="button"
@@ -346,8 +336,8 @@ export function SettingsPage({
         className="settings-content"
         onScroll={(event) => {
           const top = event.currentTarget.getBoundingClientRect().top;
-          let current: string = SECTIONS[0][0];
-          for (const [id] of SECTIONS) {
+          let current: string = SETTINGS_SECTIONS[0][0];
+          for (const [id] of SETTINGS_SECTIONS) {
             const element = document.getElementById(`settings-${id}`);
             if (element && element.getBoundingClientRect().top - top < 120)
               current = id;
@@ -361,7 +351,7 @@ export function SettingsPage({
               <li key={account.id} className="account-list__item">
                 <Avatar
                   account={account}
-                  size={40}
+                  size={34}
                   color={accountColor(accounts, account.id)}
                 />
                 <span>
@@ -386,7 +376,7 @@ export function SettingsPage({
                   title="Remove account"
                   onClick={() => setRemoving(account)}
                 >
-                  <Trash2 size={18} />
+                  <Trash2 size={16} />
                 </button>
               </li>
             ))}
@@ -397,7 +387,7 @@ export function SettingsPage({
             disabled={!configured}
             onClick={onAddAccount}
           >
-            <UserPlus size={18} /> Add account
+            <UserPlus size={16} /> Add account
           </button>
           {accounts.length > 1 && (
             <Row
@@ -557,11 +547,7 @@ export function SettingsPage({
 
         <Section id="appearance" title="Appearance">
           <Row label="Theme">
-            <span
-              className="segmented segmented--icons"
-              role="radiogroup"
-              aria-label="Theme"
-            >
+            <span className="segmented" role="radiogroup" aria-label="Theme">
               {themes.map(({ value, label, icon: Icon }) => (
                 <button
                   key={value}
@@ -581,13 +567,14 @@ export function SettingsPage({
               role="radiogroup"
               aria-label="Accent color"
             >
-              {ACCENTS.map((color) => (
+              {ACCENTS.map(([color, name]) => (
                 <button
                   key={color}
                   type="button"
                   role="radio"
                   aria-checked={preferences.accentColor.toLowerCase() === color}
-                  aria-label={color}
+                  aria-label={name}
+                  title={name}
                   style={{ background: color }}
                   onClick={() => onUpdate({ accentColor: color })}
                 />
@@ -596,7 +583,7 @@ export function SettingsPage({
                 value={
                   /^#[0-9a-f]{6}$/i.test(preferences.accentColor)
                     ? preferences.accentColor
-                    : '#0b57d0'
+                    : '#4085f5'
                 }
                 onPick={(accentColor) => onUpdate({ accentColor })}
               />
