@@ -425,7 +425,7 @@ func TestInstallCLIKeepsOtherFiles(t *testing.T) {
 // A link into an AppImage would be dead once the app quits.
 func TestInstallCLICopiesFromAppImage(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("APPIMAGE", "/opt/clay-mail.AppImage")
+	runFromAppImage(t, "/opt/clay-mail.AppImage")
 	cli := filepath.Join(t.TempDir(), cliName)
 	t.Setenv("PATH", filepath.Dir(cli))
 	s := &MailService{dataDir: t.TempDir()}
