@@ -1,0 +1,186 @@
+<!doctype html>
+<!-- A newsletter that explains SQLite's write-ahead log with a working model. -->
+<html>
+  <head>
+    <style>
+      body {
+        margin: 0;
+        padding: 32px 24px;
+        background: #fff;
+        color: #1d1d1f;
+        font:
+          17px/1.6 Georgia,
+          'Times New Roman',
+          serif;
+      }
+      .wrap {
+        max-width: 580px;
+        margin: 0 auto;
+      }
+      .from {
+        margin: 0 0 18px;
+        color: #b3372f;
+        font-weight: 700;
+      }
+      h1 {
+        margin: 0 0 12px;
+        font-size: 34px;
+        line-height: 1.12;
+        letter-spacing: -0.02em;
+      }
+      p {
+        margin: 0 0 16px;
+      }
+      .lab {
+        margin: 24px 0;
+        padding: 18px 20px;
+        border: 2px solid #1d1d1f;
+        border-radius: 4px;
+        font:
+          14px/1.45 'Helvetica Neue',
+          Arial,
+          sans-serif;
+      }
+      .lab h2 {
+        margin: 0 0 8px;
+        font-size: 14px;
+      }
+      .file {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        min-height: 44px;
+        margin-bottom: 16px;
+      }
+      .page {
+        display: grid;
+        place-items: center;
+        width: 44px;
+        height: 44px;
+        border-radius: 3px;
+        background: #ece9e4;
+        transition: background 0.4s;
+      }
+      .page.new {
+        background: #ffd166;
+        animation: in 0.25s;
+      }
+      .page.saved {
+        background: #8fd3b0;
+      }
+      @keyframes in {
+        from {
+          transform: scale(0.6);
+        }
+      }
+      .lab button {
+        padding: 9px 16px;
+        border: 0;
+        border-radius: 3px;
+        background: #1d1d1f;
+        color: #fff;
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .lab button:hover {
+        background: #444;
+      }
+      .lab button:disabled {
+        background: #c9c6c1;
+        cursor: default;
+      }
+      #told {
+        margin: 12px 0 0;
+        color: #5b5b60;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <p class="from">The Weekly Bit, issue 212</p>
+      <h1>Why SQLite writes everything down twice</h1>
+      <p>
+        The simple way to save a change is to lock the database file, and make
+        everyone else wait. SQLite’s write-ahead log does something smarter: it
+        leaves the database alone, and adds the change to the end of a second
+        file.
+      </p>
+      <div class="lab" id="lab" hidden>
+        <h2>mail.db</h2>
+        <div class="file" id="db"></div>
+        <h2>mail.db-wal</h2>
+        <div class="file" id="wal"></div>
+        <button type="button" id="write">Write a page</button>
+        <button type="button" id="checkpoint" disabled>Checkpoint</button>
+        <p id="told" aria-live="polite">
+          Write a few pages and watch which file changes.
+        </p>
+      </div>
+      <p>
+        Readers check the log first, then the database, so they always see the
+        newest page without waiting for a writer. Now and then a checkpoint
+        copies the log back and the file starts over.
+      </p>
+      <p>
+        <a href="https://weeklybit.example/212">Read the whole story</a>, with a
+        look at what happens when the power goes out halfway.
+      </p>
+    </div>
+    <script>
+      var db = document.getElementById('db');
+      var wal = document.getElementById('wal');
+      var told = document.getElementById('told');
+      var checkpoint = document.getElementById('checkpoint');
+      var versions = [1, 1, 1, 1, 1, 1, 1, 1];
+      var log = [];
+      var order = [2, 5, 2, 0, 6, 3, 5, 7];
+      var next = 0;
+
+      function page(name, kind) {
+        var box = document.createElement('div');
+        box.className = 'page ' + (kind || '');
+        box.textContent = name;
+        return box;
+      }
+      function name(i, version) {
+        return 'ABCDEFGH'[i] + version;
+      }
+      versions.forEach(function (v, i) {
+        db.appendChild(page(name(i, v)));
+      });
+      document.getElementById('write').addEventListener('click', function () {
+        if (log.length === 8) {
+          told.textContent = 'The log is getting long. Time for a checkpoint.';
+          return;
+        }
+        var i = order[next++ % order.length];
+        versions[i]++;
+        log.push(i);
+        wal.appendChild(page(name(i, versions[i]), 'new'));
+        checkpoint.disabled = false;
+        told.textContent =
+          'Page ' +
+          name(i, versions[i]) +
+          ' went to the log. The database still has the old one, and nobody had to wait.';
+      });
+      checkpoint.addEventListener('click', function () {
+        var changed = log.filter(function (v, i) {
+          return log.indexOf(v) === i;
+        });
+        changed.forEach(function (i) {
+          db.replaceChild(page(name(i, versions[i]), 'saved'), db.children[i]);
+        });
+        told.textContent =
+          log.length +
+          ' writes became ' +
+          changed.length +
+          ' page updates. Only the newest version of each page is copied.';
+        log = [];
+        wal.textContent = '';
+        checkpoint.disabled = true;
+      });
+      document.getElementById('lab').hidden = false;
+    </script>
+  </body>
+</html>

@@ -20,8 +20,8 @@ import (
 
 	"github.com/zalando/go-keyring"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/google"
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/google"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 const (

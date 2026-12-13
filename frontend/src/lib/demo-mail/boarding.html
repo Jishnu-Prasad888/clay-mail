@@ -1,0 +1,270 @@
+<!doctype html>
+<!-- A check-in mail: a countdown, and seats to pick that update the pass. -->
+<html>
+  <head>
+    <style>
+      body {
+        margin: 0;
+        padding: 28px 20px;
+        background: #dfe9e6;
+        color: #12332f;
+        font:
+          15px/1.5 'Helvetica Neue',
+          Arial,
+          sans-serif;
+      }
+      .wrap {
+        max-width: 600px;
+        margin: 0 auto;
+      }
+      h1 {
+        margin: 0 0 4px;
+        font-size: 27px;
+        letter-spacing: -0.02em;
+        line-height: 1.2;
+      }
+      .lead {
+        margin: 0 0 20px;
+        color: #47655f;
+      }
+      .pass {
+        display: flex;
+        border-radius: 16px;
+        background: #0d4f47;
+        color: #f3faf8;
+      }
+      .pass small,
+      .stub small {
+        display: block;
+        color: #9cc9c1;
+        font-size: 12px;
+      }
+      .trip {
+        flex: 1;
+        padding: 20px 22px;
+      }
+      .route {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .route b {
+        font-size: 34px;
+        line-height: 1.1;
+        letter-spacing: -0.02em;
+      }
+      .route svg {
+        flex: 1;
+        min-width: 60px;
+        height: 54px;
+        margin: 0 14px;
+      }
+      .facts {
+        display: flex;
+        gap: 26px;
+        margin-top: 16px;
+      }
+      .stub {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        width: 112px;
+        padding: 20px 0;
+        border-left: 2px dashed #3b7a71;
+        text-align: center;
+      }
+      .stub strong {
+        font-size: 38px;
+        line-height: 1.1;
+        letter-spacing: -0.02em;
+      }
+      .seats {
+        margin-top: 12px;
+        padding: 18px 22px 20px;
+        border-radius: 16px;
+        background: #fff;
+      }
+      .seats h2 {
+        margin: 0 0 2px;
+        font-size: 17px;
+      }
+      .seats p {
+        margin: 0 0 14px;
+        color: #5a736e;
+        font-size: 13px;
+      }
+      .cabin {
+        display: grid;
+        grid-template-columns: repeat(12, 1fr);
+        gap: 5px;
+      }
+      .cabin button {
+        height: 30px;
+        padding: 0;
+        border: 0;
+        border-radius: 7px 7px 4px 4px;
+        background: #d3e8e3;
+        color: #12332f;
+        font:
+          11px 'Helvetica Neue',
+          Arial,
+          sans-serif;
+        cursor: pointer;
+      }
+      .cabin button:hover {
+        background: #a9d3ca;
+      }
+      .cabin button:disabled {
+        background: #eef1f0;
+        color: #b4c0bd;
+        cursor: default;
+      }
+      .cabin button[aria-pressed='true'] {
+        background: #f0643c;
+        color: #fff;
+        font-weight: 700;
+      }
+      .aisle {
+        grid-column: 1 / -1;
+        height: 8px;
+      }
+      .go {
+        display: inline-block;
+        margin-top: 18px;
+        padding: 11px 22px;
+        border-radius: 22px;
+        background: #f0643c;
+        color: #fff;
+        font-weight: 700;
+        text-decoration: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Check-in is open, Sam</h1>
+      <p class="lead" id="left">Your flight to Lisbon leaves tomorrow.</p>
+      <div class="pass">
+        <div class="trip">
+          <div class="route">
+            <span><b>SFO</b><small>San Francisco</small></span>
+            <svg viewBox="0 0 200 54" aria-hidden="true">
+              <path
+                id="arc"
+                d="M4 46 Q100 -14 196 46"
+                fill="none"
+                stroke="#5fa196"
+                stroke-width="2"
+                stroke-dasharray="3 6"
+                stroke-linecap="round"
+              />
+              <path
+                id="plane"
+                d="M9 0 -6 6 -3 0 -6 -6Z"
+                fill="#ffb199"
+                transform="translate(100 16)"
+              />
+            </svg>
+            <span><b>LIS</b><small>Lisbon</small></span>
+          </div>
+          <div class="facts">
+            <span><small>Flight</small>SK 482</span>
+            <span><small>Departs</small>Tomorrow, 18:45</span>
+            <span><small>Gate</small>B22</span>
+          </div>
+        </div>
+        <div class="stub">
+          <small>Seat</small>
+          <strong id="seat">14A</strong>
+          <small id="kind">Window</small>
+        </div>
+      </div>
+      <div class="seats" id="seats" hidden>
+        <h2>Change your seat</h2>
+        <p>Rows 10 to 21. Grey seats are taken.</p>
+        <div class="cabin" id="cabin"></div>
+      </div>
+      <a class="go" href="https://skyway.example/checkin">Check in</a>
+    </div>
+    <script>
+      // Seats
+      var taken =
+        '10A 10D 11C 11F 12B 12E 13A 13F 15C 15D 16B 17A 17E 18F 19B 19C 20D 21A 21E';
+      var cabin = document.getElementById('cabin');
+      'ABCDEF'.split('').forEach(function (letter) {
+        for (var row = 10; row < 22; row++) {
+          var seat = document.createElement('button');
+          seat.type = 'button';
+          seat.textContent = row + letter;
+          seat.disabled = taken.indexOf(row + letter) >= 0;
+          seat.setAttribute('aria-pressed', row + letter === '14A');
+          cabin.appendChild(seat);
+        }
+        if (letter === 'C') {
+          var aisle = document.createElement('div');
+          aisle.className = 'aisle';
+          cabin.appendChild(aisle);
+        }
+      });
+      cabin.addEventListener('click', function (event) {
+        var seat = event.target.closest('button');
+        if (!seat) return;
+        cabin
+          .querySelector('[aria-pressed="true"]')
+          .setAttribute('aria-pressed', 'false');
+        seat.setAttribute('aria-pressed', 'true');
+        document.getElementById('seat').textContent = seat.textContent;
+        document.getElementById('kind').textContent = /[AF]/.test(
+          seat.textContent,
+        )
+          ? 'Window'
+          : /[BE]/.test(seat.textContent)
+            ? 'Middle'
+            : 'Aisle';
+      });
+      document.getElementById('seats').hidden = false;
+
+      // Countdown
+      var leaves = new Date();
+      leaves.setDate(leaves.getDate() + 1);
+      leaves.setHours(18, 45, 0, 0);
+      function tick() {
+        var s = Math.max(0, Math.floor((leaves - Date.now()) / 1000));
+        var two = function (n) {
+          return (n < 10 ? '0' : '') + n;
+        };
+        document.getElementById('left').textContent =
+          'Your flight to Lisbon leaves in ' +
+          Math.floor(s / 3600) +
+          ' h ' +
+          two(Math.floor(s / 60) % 60) +
+          ' min ' +
+          two(s % 60) +
+          ' s.';
+      }
+      tick();
+      setInterval(tick, 1000);
+
+      // The plane follows its route once, then rests over the Atlantic.
+      var arc = document.getElementById('arc');
+      var plane = document.getElementById('plane');
+      var length = arc.getTotalLength();
+      var still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var start;
+      function fly(now) {
+        start = start || now;
+        var t = still ? 1 : Math.min(1, (now - start) / 1600);
+        var at = (1 - Math.pow(1 - t, 3)) * 0.62 * length;
+        var a = arc.getPointAtLength(at);
+        var b = arc.getPointAtLength(at + 1);
+        var turn = (Math.atan2(b.y - a.y, b.x - a.x) * 180) / Math.PI;
+        plane.setAttribute(
+          'transform',
+          'translate(' + a.x + ' ' + a.y + ') rotate(' + turn + ')',
+        );
+        if (t < 1) requestAnimationFrame(fly);
+      }
+      requestAnimationFrame(fly);
+    </script>
+  </body>
+</html>

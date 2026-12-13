@@ -3,7 +3,7 @@ package gmail
 import (
 	"testing"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 func TestSenderCheck(t *testing.T) {

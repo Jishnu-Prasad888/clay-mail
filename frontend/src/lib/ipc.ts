@@ -1,5 +1,5 @@
 import { Events } from '@wailsio/runtime';
-import * as Service from '../../bindings/github.com/Jishnu-Prasad888/my-mail/mailservice';
+import * as Service from '../../bindings/github.com/Jishnu-Prasad888/clay-mail/mailservice';
 import type {
   Account,
   Address,

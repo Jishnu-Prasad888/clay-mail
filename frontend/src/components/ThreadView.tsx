@@ -25,8 +25,9 @@ import { displayName, fileSize, fullDate, listDate } from '../lib/format';
 import { filesOf } from '../lib/attachments';
 import { labelName, visibleLabelIds } from '../lib/labels';
 import { unsubscribeLink } from '../lib/mailto';
-import { threadKey } from '../lib/threads';
+import { accountColor, threadKey } from '../lib/threads';
 import { SenderAvatar } from './Avatar';
+import { LabelChip } from './LabelChip';
 import { labelItems } from './labelItems';
 import { MessageBody } from './MessageBody';
 import type { ThreadAction } from './ThreadList';
@@ -90,7 +91,7 @@ function AttachmentChip({
         className="attachment-chip__icon"
         data-kind={attachment.mimeType.split('/')[0]}
       >
-        <FileText size={20} />
+        <FileText size={17} />
         <small>{ext.slice(0, 4)}</small>
       </span>
       <span className="attachment-chip__text">
@@ -160,7 +161,7 @@ function MessageCard({
         className="message-card message-card--collapsed"
         onClick={onToggle}
       >
-        <SenderAvatar name={name} email={message.from.email} />
+        <SenderAvatar name={name} email={message.from.email} size={34} />
         {/* Its click reaches the card, which does the rest. */}
         <button
           type="button"
@@ -178,7 +179,7 @@ function MessageCard({
   return (
     <article className="message-card" aria-label={`Message from ${name}`}>
       <header className="message-card__header">
-        <SenderAvatar name={name} email={message.from.email} />
+        <SenderAvatar name={name} email={message.from.email} size={34} />
         <div className="message-card__who" onClick={onToggle}>
           <div>
             <button
@@ -221,7 +222,7 @@ function MessageCard({
           aria-pressed={message.starred}
           onClick={() => onStar(!message.starred)}
         >
-          <Star size={18} fill={message.starred ? 'currentColor' : 'none'} />
+          <Star size={16} fill={message.starred ? 'currentColor' : 'none'} />
         </button>
         {isDraft ? (
           <button
@@ -231,7 +232,7 @@ function MessageCard({
             title="Edit draft"
             onClick={onEditDraft}
           >
-            <Pencil size={18} />
+            <Pencil size={16} />
           </button>
         ) : (
           <button
@@ -241,7 +242,7 @@ function MessageCard({
             title="Reply"
             onClick={() => onReply('reply')}
           >
-            <Reply size={18} />
+            <Reply size={16} />
           </button>
         )}
         <button
@@ -251,7 +252,7 @@ function MessageCard({
           aria-haspopup="menu"
           onClick={(event) => setMenu(anchorOf(event.currentTarget))}
         >
-          <MoreVertical size={18} />
+          <MoreVertical size={16} />
         </button>
       </header>
       {!message.bodyLoaded && !message.bodyHtml && !message.bodyText ? (
@@ -263,7 +264,7 @@ function MessageCard({
           </p>
         ) : (
           <div className="message-card__failed" role="alert">
-            <CircleAlert size={18} />
+            <CircleAlert size={16} />
             <p>
               Couldn’t load this message.{error ? ` ${error}` : ''}
               <small>{message.snippet}</small>
@@ -458,7 +459,7 @@ export function ThreadView({
             title="Back (u)"
             onClick={onClose}
           >
-            <ArrowLeft size={20} />
+            <ArrowLeft size={17} />
           </button>
         )}
         {inTrash ? (
@@ -469,7 +470,7 @@ export function ThreadView({
             title="Move to Inbox"
             onClick={() => onAction('untrash')}
           >
-            <Inbox size={18} />
+            <Inbox size={16} />
           </button>
         ) : inSpam ? (
           <button
@@ -479,7 +480,7 @@ export function ThreadView({
             title="Not spam"
             onClick={() => onAction('notspam')}
           >
-            <ShieldCheck size={18} />
+            <ShieldCheck size={16} />
           </button>
         ) : (
           <>
@@ -490,7 +491,7 @@ export function ThreadView({
               title={inInbox ? 'Archive (e)' : 'Move to Inbox'}
               onClick={() => onAction(inInbox ? 'archive' : 'inbox')}
             >
-              {inInbox ? <Archive size={18} /> : <Inbox size={18} />}
+              {inInbox ? <Archive size={16} /> : <Inbox size={16} />}
             </button>
             <button
               type="button"
@@ -499,7 +500,7 @@ export function ThreadView({
               title="Report spam (!)"
               onClick={() => onAction('spam')}
             >
-              <ShieldAlert size={18} />
+              <ShieldAlert size={16} />
             </button>
           </>
         )}
@@ -510,7 +511,7 @@ export function ThreadView({
           title={inTrash || inSpam ? 'Delete forever' : 'Delete (#)'}
           onClick={() => onAction(inTrash || inSpam ? 'delete' : 'trash')}
         >
-          <Trash2 size={18} />
+          <Trash2 size={16} />
         </button>
         <span className="list-toolbar__divider" />
         <button
@@ -520,7 +521,7 @@ export function ThreadView({
           title="Mark as unread (U)"
           onClick={() => onAction('unread')}
         >
-          <Mail size={18} />
+          <Mail size={16} />
         </button>
         <button
           type="button"
@@ -532,7 +533,7 @@ export function ThreadView({
           disabled={!thread}
           onClick={() => onAction(starred ? 'unstar' : 'star')}
         >
-          <Star size={18} fill={starred ? 'currentColor' : 'none'} />
+          <Star size={16} fill={starred ? 'currentColor' : 'none'} />
         </button>
         <button
           type="button"
@@ -543,7 +544,10 @@ export function ThreadView({
           disabled={!thread}
           onClick={() => onAction(important ? 'unimportant' : 'important')}
         >
-          <CircleAlert size={18} color={important ? '#e8a90c' : undefined} />
+          <CircleAlert
+            size={16}
+            color={important ? 'var(--star)' : undefined}
+          />
         </button>
         <button
           type="button"
@@ -554,7 +558,7 @@ export function ThreadView({
           disabled={!thread}
           onClick={(event) => setLabelMenu(anchorOf(event.currentTarget))}
         >
-          <Tag size={18} />
+          <Tag size={16} />
         </button>
         <span className="list-toolbar__spacer" />
         {!fullWidth && (
@@ -565,7 +569,7 @@ export function ThreadView({
             title="Close"
             onClick={onClose}
           >
-            <X size={20} />
+            <X size={17} />
           </button>
         )}
       </div>
@@ -604,33 +608,21 @@ export function ThreadView({
                 (l) => l.id === id && l.accountId === thread.accountId,
               );
               return (
-                <span
+                <LabelChip
                   key={id}
-                  className="label-chip label-chip--removable"
-                  style={
-                    label?.color
-                      ? {
-                          background: label.color,
-                          color: label.textColor ?? '#fff',
-                        }
-                      : undefined
+                  name={labelName(id, labels, thread.accountId)}
+                  color={label?.color}
+                  onRemove={
+                    label?.type === 'user' ? () => onRemoveLabel(id) : undefined
                   }
-                >
-                  {labelName(id, labels, thread.accountId)}
-                  {label?.type === 'user' && (
-                    <button
-                      type="button"
-                      aria-label={`Remove label ${label.name}`}
-                      onClick={() => onRemoveLabel(id)}
-                    >
-                      <X size={12} />
-                    </button>
-                  )}
-                </span>
+                />
               );
             })}
             {accounts.length > 1 && me && (
-              <span className="label-chip label-chip--account">{me.email}</span>
+              <LabelChip
+                name={me.email}
+                color={accountColor(accounts, me.id)}
+              />
             )}
           </h1>
           <div className="thread-view__messages">
@@ -677,7 +669,7 @@ export function ThreadView({
                   className="outlined-button"
                   onClick={() => onReply(last, 'reply')}
                 >
-                  <Reply size={18} /> Reply
+                  <Reply size={16} /> Reply
                 </button>
                 {last.to.length + last.cc.length > 1 && (
                   <button
@@ -685,7 +677,7 @@ export function ThreadView({
                     className="outlined-button"
                     onClick={() => onReply(last, 'all')}
                   >
-                    <ReplyAll size={18} /> Reply all
+                    <ReplyAll size={16} /> Reply all
                   </button>
                 )}
                 <button
@@ -693,7 +685,7 @@ export function ThreadView({
                   className="outlined-button"
                   onClick={() => onReply(last, 'forward')}
                 >
-                  <Forward size={18} /> Forward
+                  <Forward size={16} /> Forward
                 </button>
               </div>
             )

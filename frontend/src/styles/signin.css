@@ -1,0 +1,340 @@
+/* First run, and adding an account later. */
+
+.onboarding {
+  display: grid;
+  grid-template-columns: minmax(440px, 1fr) minmax(0, 1.15fr);
+  gap: var(--gap);
+  height: 100%;
+  padding: var(--gap);
+}
+.onboarding__card {
+  display: flex;
+  flex-direction: column;
+  padding: 32px clamp(28px, 4vw, 56px);
+  overflow: auto;
+  border-radius: 18px;
+  background: var(--panel);
+}
+.onboarding__brand svg {
+  width: 26px;
+  height: 26px;
+}
+.onboarding__brand .brand__name {
+  font-size: 21px;
+}
+.onboarding__step {
+  display: grid;
+  gap: 14px;
+  width: 100%;
+  max-width: 480px;
+  margin: auto 0;
+  padding: 28px 0;
+  animation: step-in 240ms var(--ease);
+}
+@keyframes step-in {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+}
+.onboarding__step h1 {
+  font-size: 30px;
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+  text-wrap: balance;
+}
+.onboarding__card[data-step='welcome'] h1 {
+  font-size: clamp(36px, 3.8vw, 52px);
+  line-height: 1.04;
+  letter-spacing: -0.045em;
+}
+.onboarding__eyebrow {
+  margin-bottom: -8px;
+  color: var(--muted);
+}
+.onboarding__lead {
+  max-width: 46ch;
+  color: var(--text-2);
+  font-size: 15px;
+  line-height: 1.5;
+}
+.onboarding__points {
+  display: grid;
+  gap: 10px;
+  margin: 4px 0 14px;
+  padding: 0;
+  color: var(--text-2);
+  list-style: none;
+}
+.onboarding__points li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.onboarding__points svg {
+  width: 17px;
+  height: 17px;
+  color: var(--muted);
+}
+.onboarding__step > :is(.filled-button--large, .signin-button, .disclosure) {
+  justify-self: start;
+}
+.onboarding__nav .text-button {
+  margin-left: -10px;
+}
+.onboarding__hint {
+  color: var(--muted);
+}
+
+/* The other half shows the one thing only this app does. */
+.onboarding__scene {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 18px;
+  background:
+    radial-gradient(90% 70% at 88% 100%, #2a6ad0, transparent 70%),
+    radial-gradient(70% 60% at 8% 12%, #1b4a86, transparent 70%), #0f1c30;
+}
+.scene-draft {
+  display: grid;
+  gap: 14px;
+  width: min(400px, 78%);
+  padding: 20px;
+  border-radius: 16px;
+  background: #171719;
+  box-shadow: 0 30px 80px -20px rgb(0 0 0 / 70%);
+  color: #f4f4f5;
+}
+.scene-draft__who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #94949d;
+}
+.scene-draft__who b {
+  color: #e08bd6;
+}
+.scene-draft .avatar {
+  background: rgb(204 89 191 / 20%);
+  color: #e08bd6;
+}
+.scene-draft strong {
+  font-size: 17px;
+  letter-spacing: -0.02em;
+}
+.scene-draft p {
+  padding: 14px;
+  border-radius: 10px;
+  background: #232326;
+  color: #c0c0c7;
+  line-height: 1.55;
+}
+.scene-draft__actions {
+  display: flex;
+  gap: 6px;
+}
+.scene-draft__actions span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 16px;
+  background: #232326;
+  font-weight: 550;
+}
+.scene-draft__actions span:first-child {
+  background: #f6f6f7;
+  color: #0c0c0e;
+}
+@media (max-width: 960px) {
+  .onboarding {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .onboarding__step {
+    margin-inline: auto;
+  }
+  .onboarding__scene {
+    display: none;
+  }
+}
+
+.signin-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 42px;
+  padding: 0 22px 0 18px;
+  border-radius: 21px;
+  background: var(--strong);
+  color: var(--on-strong);
+  font-size: 14px;
+  font-weight: 550;
+}
+.signin-button:hover {
+  background: var(--strong-hover);
+}
+.client-setup {
+  display: grid;
+  gap: 14px;
+  justify-items: start;
+  padding: 12px 0;
+}
+.client-setup > :not(.disclosure) {
+  width: 100%;
+}
+.drop-zone {
+  display: grid;
+  justify-items: center;
+  gap: 4px;
+  padding: 26px 20px;
+  border-radius: var(--r-panel);
+  background: var(--raised);
+  color: var(--muted);
+  text-align: center;
+  cursor: pointer;
+  transition: background 120ms;
+}
+.drop-zone:hover {
+  background: var(--raised-hover);
+}
+.drop-zone[data-dragging='true'] {
+  box-shadow: inset 0 0 0 2px var(--accent-ink);
+}
+.drop-zone svg {
+  margin-bottom: 6px;
+}
+.drop-zone strong {
+  color: var(--text);
+}
+.manual-client {
+  display: grid;
+  gap: 14px;
+}
+.manual-client .filled-button {
+  justify-self: start;
+}
+.setup-guide {
+  display: grid;
+  gap: 14px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+.setup-guide li {
+  position: relative;
+  display: grid;
+  gap: 2px;
+  padding-left: 32px;
+  counter-increment: step;
+}
+.setup-guide li::before {
+  content: counter(step);
+  position: absolute;
+  top: -1px;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--raised-hover);
+  font-size: 11px;
+  font-weight: 600;
+}
+.setup-guide p {
+  color: var(--muted);
+}
+.setup-guide__links {
+  display: flex;
+  gap: 16px;
+}
+.setup-guide .link-button {
+  justify-self: start;
+}
+
+.signin-dialog {
+  width: 440px;
+}
+.signin-progress {
+  display: grid;
+  gap: 16px;
+}
+.signin-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.signin-steps li {
+  position: relative;
+  display: flex;
+  gap: 14px;
+  padding: 9px 0;
+  color: var(--muted);
+}
+.signin-steps li:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  top: 37px;
+  bottom: -5px;
+  left: 11.5px;
+  width: 1px;
+  background: var(--line-strong);
+}
+.signin-steps li > span:last-child {
+  display: grid;
+  gap: 1px;
+}
+.signin-steps strong {
+  font-weight: 550;
+}
+.signin-steps__marker {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--raised-hover);
+  font-size: 11px;
+  font-weight: 600;
+}
+.signin-steps li:is([data-state='active'], [data-state='done']) strong {
+  color: var(--text);
+}
+.signin-steps li[data-state='done'] .signin-steps__marker {
+  background: #4dba78;
+  color: #0c0c0e;
+}
+.signin-steps li[data-state='error'] .signin-steps__marker {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  color: var(--danger);
+}
+.signin-browser,
+.signin-error {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: var(--raised);
+  color: var(--text-2);
+}
+.signin-error {
+  background: color-mix(in srgb, var(--danger) 13%, transparent);
+  color: var(--text);
+}
+.signin-browser__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.signin-browser .tonal-button {
+  background: var(--raised-hover);
+}
+.signin-progress__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

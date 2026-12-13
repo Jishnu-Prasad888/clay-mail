@@ -20,10 +20,6 @@ export function useAppearance(preferences: Preferences | undefined): void {
         media.matches,
       );
       document.documentElement.style.setProperty(
-        '--app-surface',
-        preferences.surfaceColor,
-      );
-      document.documentElement.style.setProperty(
         '--accent',
         preferences.accentColor,
       );
@@ -35,7 +31,6 @@ export function useAppearance(preferences: Preferences | undefined): void {
       APPEARANCE_STORAGE_KEY,
       JSON.stringify({
         theme: preferences.theme,
-        surfaceColor: preferences.surfaceColor,
         accentColor: preferences.accentColor,
         density: preferences.density,
       }),

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 // Results of checkSender, kept in model.Message.SenderCheck.

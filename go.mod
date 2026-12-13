@@ -1,4 +1,4 @@
-module github.com/Jishnu-Prasad888/my-mail
+module github.com/Jishnu-Prasad888/clay-mail
 
 go 1.26.4
 

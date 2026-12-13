@@ -1,0 +1,358 @@
+/* Writing mail: floating windows, and the reply inside a conversation. */
+
+.composer-dock {
+  position: fixed;
+  z-index: 120;
+  right: 18px;
+  bottom: 18px;
+  left: 18px;
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: none;
+}
+/* Leaves room to scroll what an open composer covers, and keeps buttons clear
+   of minimised ones. */
+.app-shell[data-composing='minimized'] .main-surface {
+  margin-bottom: 52px;
+}
+.app-shell[data-composing='open']
+  :is(
+    .thread-view__scroll,
+    .thread-rows,
+    .queue-detail-pane,
+    .settings-content
+  ) {
+  padding-bottom: min(580px, 72vh);
+}
+.composer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  /* Several windows share the width instead of running off the edge. */
+  flex: 0 1 540px;
+  min-width: 0;
+  max-height: calc(100vh - 84px);
+  border-radius: 14px;
+  background: var(--float);
+  box-shadow: var(--shadow-float);
+  pointer-events: auto;
+  animation: composer-in 200ms var(--ease);
+}
+@keyframes composer-in {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+}
+.composer[data-minimized='true'] {
+  flex-basis: 270px;
+}
+.composer[inert] .composer__body {
+  opacity: 0.6;
+}
+/* A reply written inside its conversation: part of the page, not a window. */
+.composer--inline {
+  max-height: none;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+  animation: none;
+}
+.composer[data-maximized='true'] {
+  position: fixed;
+  inset: 52px max(24px, calc((100vw - 1000px) / 2)) 24px;
+  max-height: none;
+}
+.composer__header {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  height: 42px;
+  padding: 0 8px 0 16px;
+  cursor: default;
+}
+.composer[data-minimized='true'] .composer__header {
+  cursor: pointer;
+}
+.composer__header strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer__status {
+  margin-right: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.composer__header button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-control);
+  color: var(--muted);
+}
+.composer__header button:hover {
+  background: var(--raised-hover);
+  color: var(--text);
+}
+.composer__body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0 16px;
+}
+.composer__from,
+.recipient-field,
+.composer__subject {
+  flex: none;
+  min-height: 38px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+}
+.composer__from {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+}
+.composer__from span,
+.recipient-field__label {
+  flex: none;
+  min-width: 32px;
+  color: var(--muted);
+}
+.composer__from select {
+  flex: 1;
+  min-width: 0;
+  border-radius: 6px;
+  color: var(--text);
+}
+.recipient-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+  cursor: text;
+}
+.recipient-field__chips {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.recipient-field__chips input {
+  flex: 1;
+  min-width: 120px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.recipient-field__toggles {
+  display: flex;
+  gap: 10px;
+}
+.recipient-field__toggles .link-button {
+  color: var(--muted);
+}
+.recipient-field__toggles .link-button:hover {
+  color: var(--text);
+}
+.recipient-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 5px 0 10px;
+  overflow: hidden;
+  border-radius: 13px;
+  background: var(--raised-hover);
+  white-space: nowrap;
+}
+.recipient-chip[data-invalid='true'] {
+  background: color-mix(in srgb, var(--danger) 18%, transparent);
+  color: var(--danger);
+}
+.recipient-chip button {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--muted);
+}
+.recipient-chip button:hover {
+  color: var(--text);
+}
+.suggestions {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + 4px);
+  left: 32px;
+  width: min(380px, calc(100% - 32px));
+  max-height: 260px;
+  margin: 0;
+  padding: 6px;
+  overflow: auto;
+  border-radius: var(--r-panel);
+  background: var(--float);
+  box-shadow: var(--shadow-float);
+  list-style: none;
+}
+.suggestions li {
+  display: grid;
+  padding: 6px 10px;
+  border-radius: var(--r-row);
+  cursor: pointer;
+}
+.suggestions li:is([aria-selected='true'], :hover) {
+  background: var(--raised-hover);
+}
+.suggestions strong {
+  font-weight: 500;
+}
+.suggestions .muted {
+  font-size: 12px;
+}
+.composer__subject {
+  padding: 0;
+  background: none;
+  font-weight: 550;
+}
+.composer__subject::placeholder {
+  font-weight: 400;
+}
+.rich-editor {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.rich-editor__area {
+  flex: 1;
+  min-height: 220px;
+  max-height: 52vh;
+  padding: 14px 0;
+  overflow: auto;
+  outline: none;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.composer[data-maximized='true'] .rich-editor__area {
+  max-height: none;
+}
+.rich-editor__area blockquote {
+  margin: 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--line-strong);
+  color: var(--muted);
+}
+.rich-editor__area img {
+  max-width: 100%;
+}
+.rich-editor__area a {
+  color: var(--accent-ink);
+}
+.rich-editor__area .signature {
+  color: var(--muted);
+}
+.rich-editor__toolbar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 2px;
+  margin: 0 -6px;
+}
+.rich-editor__toolbar .icon-button:hover,
+.composer__footer .icon-button:hover:not(:disabled) {
+  background: var(--raised-hover);
+}
+.link-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 4px 4px 4px 12px;
+  border-radius: var(--r-control);
+  background: var(--raised);
+  color: var(--muted);
+}
+.link-form input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  border: 0;
+  background: none;
+  color: var(--text);
+}
+.composer__attachments {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.composer__attachments:empty {
+  display: none;
+}
+.composer__attachments li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 12px;
+  border-radius: var(--r-row);
+  background: var(--raised);
+}
+.composer__attachments :is(svg, small) {
+  color: var(--muted);
+}
+.composer__attachments span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer__attachments button {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+.composer__attachments button:hover {
+  background: var(--raised-hover);
+}
+.composer__footer {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  padding: 10px 0 14px;
+}
+.send-button {
+  margin-right: 8px;
+}
+.composer__drop {
+  position: absolute;
+  inset: 0 8px 8px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--float) 90%, transparent);
+  box-shadow: inset 0 0 0 2px var(--accent-ink);
+  font-weight: 600;
+  pointer-events: none;
+}

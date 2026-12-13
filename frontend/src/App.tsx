@@ -18,7 +18,9 @@ import type {
 import { Composer } from './components/Composer';
 import { LoadingState } from './components/LoadingState';
 import { ConfirmDialog } from './components/Prompts';
+import { ComposeButton, PageHeader } from './components/PageHeader';
 import { QueuePage } from './components/QueuePage';
+import { ScopePicker } from './components/ScopePicker';
 import { SettingsPage } from './components/SettingsPage';
 import { ShortcutsDialog } from './components/ShortcutsDialog';
 import { Sidebar, type QueueTab, type View } from './components/Sidebar';
@@ -50,6 +52,7 @@ import { errorMessage } from './lib/error';
 import { ipc } from './lib/ipc';
 import { keyTaken } from './lib/keys';
 import { FOLDERS, labelCount, labelName } from './lib/labels';
+import { plural } from './lib/format';
 import { parseMailto, type MailtoLink } from './lib/mailto';
 
 const PAGE_SIZE = 50;
@@ -154,7 +157,7 @@ export function App() {
   // The list and a readable email need about 800px side by side. With less
   // room the conversation takes the whole area, as with the split turned off.
   const tooNarrow = useMediaQuery(
-    `(max-width: ${sidebarOpen ? '1079' : '829'}px)`,
+    `(max-width: ${sidebarOpen ? '1099' : '919'}px)`,
   );
   const [view, setView] = useState<View>({
     page: 'mail',
@@ -1537,6 +1540,21 @@ export function App() {
   );
   const showList = !open || splitPane;
   const openKey = open ? threadKey(open) : undefined;
+  const composeButton = <ComposeButton onClick={() => compose()} />;
+  const counts =
+    view.page === 'mail'
+      ? labelCount(labels, view.labelId, view.accountId)
+      : undefined;
+  const listDetail =
+    view.page === 'search'
+      ? list.loading
+        ? 'Searching…'
+        : `${plural(list.total, 'conversation')}${list.moreRemote ? ' so far' : ''}`
+      : counts?.unread && listLabel !== 'DRAFT'
+        ? `${counts.unread.toLocaleString()} unread`
+        : list.loading && list.total === 0
+          ? 'Loading…'
+          : plural(list.total, 'conversation');
 
   return (
     <div
@@ -1553,6 +1571,7 @@ export function App() {
     >
       <TopBar
         accounts={accounts}
+        labels={labels}
         scope={scope}
         syncState={snapshot.syncState}
         searchQuery={view.page === 'search' ? view.query : ''}
@@ -1569,13 +1588,7 @@ export function App() {
         }
         onMenu={() => setSidebarOpen((o) => !o)}
         onSync={syncNow}
-        onSettings={() => go({ page: 'settings', section: 'accounts' })}
-        onShortcuts={() => setShortcutsOpen(true)}
-        onScope={(accountId) =>
-          go({ page: 'mail', accountId, labelId: 'INBOX' })
-        }
-        onAddAccount={() => startSignIn()}
-        onReconnect={startSignIn}
+        onView={go}
       />
       <ReauthBanner accounts={accounts} onReconnect={startSignIn} />
       <Sidebar
@@ -1585,10 +1598,40 @@ export function App() {
         accounts={accounts}
         labels={labels}
         queue={snapshot.queue}
-        onCompose={() => compose()}
         onView={go}
+        onShortcuts={() => setShortcutsOpen(true)}
       />
       <main className="main-surface">
+        {(view.page === 'mail' || view.page === 'search') && (
+          <PageHeader
+            title={
+              accounts.length > 1 && listLabel === 'INBOX' && !scope
+                ? 'All inboxes'
+                : listTitle
+            }
+            detail={listDetail}
+          >
+            <ScopePicker
+              accounts={accounts}
+              scope={scope}
+              onScope={(accountId) =>
+                go({ page: 'mail', accountId, labelId: 'INBOX' })
+              }
+              onAddAccount={() => startSignIn()}
+              onManage={() => go({ page: 'settings', section: 'accounts' })}
+              onReconnect={startSignIn}
+            />
+            {composeButton}
+          </PageHeader>
+        )}
+        {view.page === 'settings' && (
+          <PageHeader
+            title="Settings"
+            detail={version ? `Clay Mail ${version}` : undefined}
+          >
+            {composeButton}
+          </PageHeader>
+        )}
         {(view.page === 'mail' || view.page === 'search') && (
           <div
             className="view-slot mail-view"
@@ -1750,6 +1793,7 @@ export function App() {
               dark={dark}
               shortcuts={shortcutsEnabled}
               narrow={tooNarrow}
+              action={composeButton}
               onTab={(tab) => go({ page: 'queue', tab })}
               onSelect={(id) => {
                 if (unsavedEdit.current) setLeaving({ ...view, id });

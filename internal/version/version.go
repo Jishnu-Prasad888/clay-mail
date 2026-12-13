@@ -9,5 +9,5 @@ import (
 //go:embed VERSION
 var file string
 
-// String is the version from the VERSION file, such as "2.0.0".
+// String is the version from the VERSION file, such as "1.0.0".
 var String = strings.TrimSpace(file)

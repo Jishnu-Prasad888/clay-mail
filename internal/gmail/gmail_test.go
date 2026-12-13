@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 func b64(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }

@@ -11,11 +11,11 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 	"github.com/wailsapp/wails/v3/pkg/services/notifications"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/auth"
-	"github.com/Jishnu-Prasad888/my-mail/internal/google"
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
-	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
-	"github.com/Jishnu-Prasad888/my-mail/internal/syncer"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/auth"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/google"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/paths"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/syncer"
 )
 
 //go:embed all:frontend/dist
@@ -31,6 +31,15 @@ func init() {
 	application.RegisterEvent[model.AuthProgress]("auth-progress")
 	application.RegisterEvent[map[string]any]("open-target")
 	application.RegisterEvent[string]("tray-action")
+}
+
+// frameColour is what shows until the page has painted; see --frame in the
+// frontend's base.css.
+func frameColour(theme string) application.RGBA {
+	if theme == "light" {
+		return application.NewRGB(233, 233, 237)
+	}
+	return application.NewRGB(12, 12, 14)
 }
 
 func main() {
@@ -90,7 +99,7 @@ func main() {
 		MinWidth:         760,
 		MinHeight:        560,
 		Hidden:           true,
-		BackgroundColour: application.NewRGB(248, 250, 253),
+		BackgroundColour: frameColour(prefs.Theme),
 		URL:              "/",
 		Linux:            application.LinuxWindow{WebviewGpuPolicy: application.WebviewGpuPolicyOnDemand},
 	})

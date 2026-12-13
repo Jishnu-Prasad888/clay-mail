@@ -15,6 +15,9 @@ import type {
   ThreadRef,
   ThreadSummary,
 } from '../domain';
+import boardingMail from './demo-mail/boarding.html?raw';
+import metricsMail from './demo-mail/metrics.html?raw';
+import newsletterMail from './demo-mail/newsletter.html?raw';
 import { parseAddress } from './format';
 import { htmlToText } from './text';
 
@@ -24,7 +27,7 @@ export const demoPreferences: Preferences = {
   googleClientId: 'demo.apps.googleusercontent.com',
   theme: 'system',
   surfaceColor: '#f8fafd',
-  accentColor: '#0b57d0',
+  accentColor: '#4085f5',
   density: 'comfortable',
   readingPane: 'right',
   autostart: false,
@@ -176,13 +179,20 @@ const seeds: Seed[] = [
     labels: ['SENT'],
   },
   {
+    account: 'work',
+    thread: 't-metrics',
+    from: { name: 'Northwind Metrics', email: 'metrics@northwind.dev' },
+    subject: 'Atlas beta, week three',
+    body: metricsMail,
+    minutesAgo: 60 * 3,
+    labels: ['INBOX', 'UNREAD', 'Label_atlas'],
+  },
+  {
     account: 'home',
     thread: 't-flight',
     from: { name: 'Skyway Airlines', email: 'noreply@skyway.example' },
     subject: 'Your trip to Lisbon: check-in is open',
-    body: html(
-      '<h2 style="margin:0 0 8px">Check-in is open</h2><p>Flight <b>SK 482</b> · San Francisco → Lisbon<br>Departs Fri 14 Mar, 18:45</p><p><a href="https://example.com/checkin">Check in now</a></p><img src="https://images.example.com/banner.png" alt="Lisbon at dusk" width="480">',
-    ),
+    body: boardingMail,
     minutesAgo: 60 * 5,
     labels: ['INBOX', 'CATEGORY_UPDATES', 'Label_travel'],
   },
@@ -192,7 +202,7 @@ const seeds: Seed[] = [
     from: { name: 'Corner Books', email: 'orders@cornerbooks.example' },
     subject: 'Receipt for order #10442',
     body: html(
-      '<p>Thanks for your order!</p><table><tr><td>The Overstory</td><td>$18.00</td></tr><tr><td>Shipping</td><td>$4.50</td></tr></table>',
+      '<img src="https://images.example.com/logo.png" alt="Corner Books" width="160"><p>Thanks for your order!</p><table><tr><td>The Overstory</td><td>$18.00</td></tr><tr><td>Shipping</td><td>$4.50</td></tr></table>',
     ),
     minutesAgo: 60 * 26,
     labels: ['INBOX', 'CATEGORY_UPDATES', 'Label_receipts'],
@@ -212,11 +222,9 @@ const seeds: Seed[] = [
     account: 'home',
     thread: 't-newsletter',
     from: { name: 'The Weekly Bit', email: 'hello@weeklybit.example' },
-    subject: 'Issue 212: Rust in the kernel, local-first apps, and more',
-    body: html(
-      '<p>This week: why local-first software is having a moment, a deep dive into SQLite WAL mode, and the best talks from StrangeLoop.</p>',
-    ),
-    minutesAgo: 60 * 50,
+    subject: 'Why SQLite writes everything down twice',
+    body: newsletterMail,
+    minutesAgo: 60 * 8,
     labels: ['INBOX', 'CATEGORY_PROMOTIONS'],
   },
   {

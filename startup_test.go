@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/paths"
 )
 
 func TestStartupErrorsAreExplained(t *testing.T) {

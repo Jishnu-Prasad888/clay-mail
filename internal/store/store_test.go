@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 func newStore(t *testing.T) *Store {
@@ -230,6 +230,20 @@ func TestPreferencesMigrateMailContentDefaults(t *testing.T) {
 	p, _ = s.Preferences()
 	if !p.LoadRemoteImages || !p.RunMailScripts {
 		t.Fatalf("turning images and scripts on did not stick: %+v", p)
+	}
+}
+
+// The accent changes with the new look only where nobody picked one.
+func TestPreferencesMigrateAccent(t *testing.T) {
+	for saved, want := range map[string]string{"#0b57d0": model.DefaultPreferences().AccentColor, "#9334e6": "#9334e6"} {
+		s := newStore(t)
+		if _, err := s.db.Exec(`INSERT INTO preferences(id,json) VALUES(1,?)`, `{"version":3,"accentColor":"`+saved+`","loadRemoteImages":true}`); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.Preferences()
+		if err != nil || p.AccentColor != want || !p.LoadRemoteImages {
+			t.Fatalf("%s became %s (%+v, %v)", saved, p.AccentColor, p, err)
+		}
 	}
 }
 

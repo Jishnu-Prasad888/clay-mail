@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/agentq"
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
-	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/agentq"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/paths"
 )
 
 // mailbox answers like Gmail for a fixed set of messages. Set its handler as

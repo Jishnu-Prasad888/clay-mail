@@ -9,9 +9,9 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
-	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
-	"github.com/Jishnu-Prasad888/my-mail/internal/store"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/paths"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/store"
 )
 
 // openData opens the database and the settings in it.
@@ -67,8 +67,8 @@ func startupPage(dir string, err error) string {
 	}
 	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Clay Mail</title><style>
 :root{color-scheme:light dark}
-body{margin:0;padding:32px;font:15px/1.5 system-ui,sans-serif;background:light-dark(#f8fafd,#1b1b1b);color:light-dark(#1f1f1f,#e3e3e3)}
-h1{margin:0 0 12px;font-size:20px;font-weight:500}
+body{margin:0;padding:32px;font:15px/1.5 system-ui,sans-serif;background:light-dark(#fff,#171719);color:light-dark(#17171a,#f4f4f5)}
+h1{margin:0 0 12px;font-size:20px;font-weight:600;letter-spacing:-.02em}
 .small{font-size:13px;opacity:.8}
 code{font-size:12px;overflow-wrap:anywhere;user-select:text}
 </style></head><body><h1>Clay Mail can't start</h1><p>` + html.EscapeString(startupAdvice(err)) + `</p>` + place +

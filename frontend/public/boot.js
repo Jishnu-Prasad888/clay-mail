@@ -11,8 +11,6 @@
       (saved.theme !== 'light' &&
         window.matchMedia('(prefers-color-scheme: dark)').matches);
     root.dataset.theme = dark ? 'dark' : 'light';
-    if (saved.surfaceColor)
-      root.style.setProperty('--app-surface', saved.surfaceColor);
     if (saved.accentColor)
       root.style.setProperty('--accent', saved.accentColor);
     if (saved.density) root.dataset.density = saved.density;

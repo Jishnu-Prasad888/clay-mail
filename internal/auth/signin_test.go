@@ -17,7 +17,7 @@ import (
 
 	"github.com/zalando/go-keyring"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 // fakeGoogle answers the token, profile and revoke requests.

@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { Bot } from 'lucide-react';
 import type { Account } from '../domain';
-import { avatarColor } from '../lib/format';
 
 /** A signed-in account's picture, or its initial. */
 export function Avatar({
@@ -47,7 +46,7 @@ export function Avatar({
   );
 }
 
-/** A correspondent's initial on a stable color. */
+/** A correspondent's initial. Plain, as colors stand for the user's accounts. */
 export function SenderAvatar({
   name,
   email,
@@ -59,13 +58,8 @@ export function SenderAvatar({
 }) {
   return (
     <span
-      className="avatar"
-      style={{
-        width: size,
-        height: size,
-        fontSize: size * 0.42,
-        background: avatarColor(email || name),
-      }}
+      className="avatar avatar--sender"
+      style={{ width: size, height: size, fontSize: size * 0.4 }}
       aria-hidden="true"
     >
       {(name || email || '?').trim().slice(0, 1).toUpperCase()}

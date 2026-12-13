@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/gmail"
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/gmail"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 // AllMail is the virtual label for every message outside Spam and Trash.

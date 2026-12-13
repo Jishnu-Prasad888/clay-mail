@@ -13,9 +13,9 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/services/notifications"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
-	"github.com/Jishnu-Prasad888/my-mail/internal/store"
-	"github.com/Jishnu-Prasad888/my-mail/internal/syncer"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/store"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/syncer"
 )
 
 const autostartID = "clay-mail"

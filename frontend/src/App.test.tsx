@@ -207,6 +207,23 @@ describe('keyboard', () => {
     expect(document.querySelector('.thread-view')).toBeInTheDocument();
   });
 
+  it('jumps to a page from the search field', async () => {
+    await start();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    const box = screen.getByRole('searchbox');
+    expect(box).toHaveFocus();
+    fireEvent.change(box, { target: { value: 'appr' } });
+    expect(screen.getByRole('option', { selected: true })).toHaveTextContent(
+      'Search mail for “appr”',
+    );
+    fireEvent.keyDown(box, { key: 'ArrowDown' });
+    fireEvent.keyDown(box, { key: 'Enter' });
+    expect(
+      await screen.findByRole('heading', { name: 'Approval queue' }),
+    ).toBeInTheDocument();
+    expect(box).toHaveValue('');
+  });
+
   it('is off while a menu is open', async () => {
     const { ipc, cursor } = await start();
     const modify = vi.spyOn(ipc, 'modifyThreads');
