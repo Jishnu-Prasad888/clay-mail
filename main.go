@@ -15,7 +15,6 @@ import (
 	"github.com/Jishnu-Prasad888/my-mail/internal/google"
 	"github.com/Jishnu-Prasad888/my-mail/internal/model"
 	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
-	"github.com/Jishnu-Prasad888/my-mail/internal/store"
 	"github.com/Jishnu-Prasad888/my-mail/internal/syncer"
 )
 
@@ -35,23 +34,12 @@ func init() {
 }
 
 func main() {
-	dir, err := paths.DataDir()
+	dir, db, prefs, err := openData()
 	if err != nil {
-		log.Fatalf("could not find the data directory: %v", err)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		log.Fatalf("could not create %s: %v", dir, err)
-	}
-	db, err := store.Open(paths.Database(dir))
-	if err != nil {
-		log.Fatalf("could not open the database: %v", err)
+		showStartupError(dir, err)
+		return
 	}
 	defer db.Close()
-	_ = db.ResetStaleSyncing()
-	prefs, err := db.Preferences()
-	if err != nil {
-		log.Fatalf("could not read preferences: %v", err)
-	}
 
 	desktop := &Desktop{notifier: notifications.New(), store: db}
 	desktop.runInBackground.Store(prefs.RunInBackground)
@@ -143,7 +131,7 @@ func main() {
 	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		desktop.reconcileAutostart(prefs.Autostart)
 		_ = os.RemoveAll(paths.ComposeAttachments(dir))
-		if auth, err := desktop.notifier.CheckNotificationAuthorization(); err == nil && !auth {
+		if ok, err := desktop.notifier.CheckNotificationAuthorization(); err == nil && !ok {
 			_, _ = desktop.notifier.RequestNotificationAuthorization()
 		}
 		go engine.Run(ctx, func() time.Duration {
@@ -154,6 +142,14 @@ func main() {
 			return time.Duration(p.SyncIntervalMinutes) * time.Minute
 		})
 		go watchQueue(ctx, db, desktop)
+		authSvc.Load(6*time.Second, func() {
+			desktop.Emit("app-error", auth.ErrKeyringBusy.Error())
+		}, func(wasSlow bool) {
+			desktop.Emit("data-changed", []string{"accounts"})
+			if wasSlow {
+				engine.SyncSoon()
+			}
+		})
 		desktop.UpdateTray()
 		// Catch up shortly after launch, once the UI is up.
 		time.AfterFunc(2*time.Second, engine.SyncSoon)

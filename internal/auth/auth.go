@@ -53,6 +53,11 @@ type Service struct {
 	mu           sync.RWMutex
 	clientID     string
 	clientSecret string
+	secretKnown  bool // clientSecret is what the keyring has, even if nothing
+
+	get      func(service, key string) (string, error) // keyring.Get
+	lookupMu sync.Mutex
+	lookups  map[string]*lookup
 
 	tokenMu   sync.Mutex
 	tokens    map[string]accessToken
@@ -64,39 +69,47 @@ type Service struct {
 	OnRevoked func(accountID string)
 }
 
+// New doesn't touch the keyring, which can take as long as the user needs to
+// unlock it; see Load.
 func New(clientID string) *Service {
-	s := &Service{
+	return &Service{
+		get:       keyring.Get,
+		lookups:   map[string]*lookup{},
 		clientID:  strings.TrimSpace(clientID),
 		tokens:    map[string]accessToken{},
 		refreshMu: map[string]*sync.Mutex{},
 		http:      &http.Client{Timeout: 30 * time.Second},
 	}
-	if secret, err := keyring.Get(keyringService, clientSecretKey); err == nil {
-		s.clientSecret = secret
-	}
-	return s
 }
 
 func (s *Service) Configuration() model.OAuthConfiguration {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return model.OAuthConfiguration{ClientID: s.clientID, ClientSecretConfigured: s.clientSecret != ""}
+	// Until the keyring answers, a client ID suggests there is a secret too.
+	configured := s.clientSecret != "" || (!s.secretKnown && s.clientID != "")
+	return model.OAuthConfiguration{ClientID: s.clientID, ClientSecretConfigured: configured}
 }
 
-func (s *Service) credentials() (string, string, error) {
+func (s *Service) credentials(ctx context.Context) (string, string, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.clientID == "" {
+	id := s.clientID
+	s.mu.RUnlock()
+	if id == "" {
 		return "", "", model.Invalid("Add your Google OAuth client ID in Settings → Google accounts first")
 	}
+	if err := s.loadSecret(ctx, keyringWait); err != nil {
+		return "", "", err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.clientSecret == "" {
 		return "", "", model.Invalid("Add your Google OAuth client secret in Settings → Google accounts first")
 	}
 	return s.clientID, s.clientSecret, nil
 }
 
-func (s *Service) EnsureConfigured() error {
-	_, _, err := s.credentials()
+func (s *Service) EnsureConfigured(ctx context.Context) error {
+	_, _, err := s.credentials(ctx)
 	return err
 }
 
@@ -120,7 +133,7 @@ func (s *Service) SetClientSecret(secret string) error {
 		return keyringError(err)
 	}
 	s.mu.Lock()
-	s.clientSecret = secret
+	s.clientSecret, s.secretKnown = secret, true
 	s.mu.Unlock()
 	s.clearTokens()
 	return nil
@@ -161,7 +174,7 @@ type callback struct {
 // Authorize runs the browser sign-in. It returns ErrCancelled if ctx is
 // cancelled.
 func (s *Service) Authorize(ctx context.Context, opts Options, progress Progress) (model.Account, error) {
-	clientID, clientSecret, err := s.credentials()
+	clientID, clientSecret, err := s.credentials(ctx)
 	if err != nil {
 		return model.Account{}, err
 	}
@@ -283,7 +296,9 @@ func (s *Service) Authorize(ctx context.Context, opts Options, progress Progress
 		if err := keyring.Set(keyringService, user.Sub, tokens.RefreshToken); err != nil {
 			return model.Account{}, keyringError(err)
 		}
-	} else if _, err := keyring.Get(keyringService, user.Sub); err != nil {
+	} else if _, err := s.read(ctx, user.Sub, keyringWait); errors.Is(err, ErrKeyringBusy) {
+		return model.Account{}, err
+	} else if err != nil {
 		return model.Account{}, model.Invalid("Google didn't grant offline access. Remove Clay Mail at myaccount.google.com/permissions, then sign in again.")
 	}
 	s.cache(user.Sub, tokens)
@@ -436,18 +451,18 @@ func (s *Service) AccessToken(ctx context.Context, accountID string) (string, er
 	if v, ok := s.cached(accountID); ok {
 		return v, nil
 	}
-	clientID, clientSecret, err := s.credentials()
+	clientID, clientSecret, err := s.credentials(ctx)
 	if err != nil {
 		return "", err
 	}
-	refresh, err := keyring.Get(keyringService, accountID)
+	refresh, err := s.read(ctx, accountID, keyringWait)
 	if errors.Is(err, keyring.ErrNotFound) {
 		if s.OnRevoked != nil {
 			s.OnRevoked(accountID)
 		}
 		return "", &google.APIError{Status: http.StatusUnauthorized, Reason: "invalid_grant", Message: "This account needs to be reconnected"}
 	} else if err != nil {
-		return "", keyringError(err)
+		return "", err
 	}
 	t, err := s.postToken(ctx, url.Values{
 		"client_id":     {clientID},
@@ -473,7 +488,7 @@ func (s *Service) Invalidate(accountID string) {
 
 // Revoke tells Google to forget the grant and deletes the stored token.
 func (s *Service) Revoke(ctx context.Context, accountID string) error {
-	if token, err := keyring.Get(keyringService, accountID); err == nil {
+	if token, err := s.read(ctx, accountID, keyringWait); err == nil {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, revokeURL, strings.NewReader(url.Values{"token": {token}}.Encode()))

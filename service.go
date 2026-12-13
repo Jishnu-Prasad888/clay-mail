@@ -1060,7 +1060,7 @@ func (s *MailService) RemoveAccount(ctx context.Context, accountID string) error
 }
 
 func (s *MailService) SyncNow(ctx context.Context) (model.SyncState, error) {
-	if err := s.auth.EnsureConfigured(); err != nil {
+	if err := s.auth.EnsureConfigured(ctx); err != nil {
 		return model.SyncState{}, userError(err)
 	}
 	summary := s.engine.SyncAll(ctx)
