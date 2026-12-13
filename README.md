@@ -4,10 +4,41 @@ A fast desktop client for Gmail, built with [Wails v3](https://v3.wails.io) (Go)
 
 ### Note: THIS PROJECT IS MADE FOR PERSONAL USE. EVERYTHING HERE IS AI GENERATED. USE WITH CAUTION.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/inbox-dark.png">
+  <img alt="The inbox: accounts and labels on the left, mail grouped by date on the right" src="docs/screenshots/inbox-light.png">
+</picture>
+
+## Install
+
+Download the latest version from [Releases](https://github.com/Jishnu-Prasad888/clay-mail/releases/latest). The packages are for 64-bit Linux (x86_64) and all include the `claymail` command.
+
+| System | File | Install |
+| --- | --- | --- |
+| Debian, Ubuntu, Pop!_OS | `.deb` | `sudo apt install ./clay-mail_*_amd64.deb` |
+| Fedora | `.rpm` | `sudo dnf install ./clay-mail-*.x86_64.rpm` |
+| Arch | `.pkg.tar.zst` | `sudo pacman -U clay-mail-*-x86_64.pkg.tar.zst` |
+| Others | `.AppImage` | `chmod +x` it and run it |
+
+You also need a Google OAuth client of your own; see [Google setup](#google-setup).
+
+## Mail that does things
+
+Mail can bring its own scripts. Clay Mail runs them in a sandboxed frame that can't reach the app or your accounts, and only after you allow it for that mail or that sender. Here you pick a seat right inside a check-in mail:
+
+![A check-in mail with a countdown, a boarding pass and a seat map](docs/screenshots/mail-boarding.png)
+
+| A report with a live chart | A newsletter with a working model |
+| --- | --- |
+| ![A weekly report with a chart that follows the pointer](docs/screenshots/mail-report.png) | ![A newsletter that explains SQLite's write-ahead log](docs/screenshots/mail-newsletter.png) |
+
+These three are in the demo, and their source is in [`frontend/src/lib/demo-mail`](frontend/src/lib/demo-mail). The people and companies in the screenshots are made up.
+
 ## Features
 
-- **Gmail's layout and interactions**
-  - Conversation list with stars, importance, labels, attachments and hover actions.
+- **Your mail at a glance**
+  - Search or jump to any folder, label, account or setting from one field (`Ctrl+K`).
+  - Conversations grouped by date, with stars, importance, labels, attachments and hover actions.
   - Reading pane to the right, or full-width conversations.
   - Bulk select, archive, delete, spam, read/unread, label, and delete forever.
   - Paging, plus "Load older mail" that fetches further back from Gmail.
@@ -38,6 +69,8 @@ A fast desktop client for Gmail, built with [Wails v3](https://v3.wails.io) (Go)
 - **Appearance**: light, dark and system themes, accent color, and comfortable or compact density.
 
 ## The approval queue (for your agents)
+
+![A draft from an agent waiting for approval, with the agent's reason above it](docs/screenshots/approval-queue.png)
 
 Agents use the `claymail` CLI. It can only **queue** mail; it never sends.
 

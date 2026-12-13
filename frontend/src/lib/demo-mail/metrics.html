@@ -1,0 +1,267 @@
+<!doctype html>
+<!-- A weekly report: switch between measures and point at a day. -->
+<html>
+  <head>
+    <style>
+      body {
+        margin: 0;
+        padding: 26px 24px;
+        background: #f6f7fb;
+        color: #1b1f3b;
+        font:
+          14px/1.5 'Segoe UI',
+          'Helvetica Neue',
+          Arial,
+          sans-serif;
+      }
+      .wrap {
+        max-width: 640px;
+        margin: 0 auto;
+      }
+      h1 {
+        margin: 0;
+        font-size: 23px;
+        letter-spacing: -0.02em;
+      }
+      .lead {
+        margin: 4px 0 18px;
+        color: #5c6183;
+      }
+      .tabs {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+      }
+      .tabs button {
+        padding: 12px 14px;
+        border: 0;
+        border-radius: 10px;
+        background: #e9ebf5;
+        color: #1b1f3b;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .tabs button:hover {
+        background: #dfe2f0;
+      }
+      .tabs button[aria-pressed='true'] {
+        background: #1b1f3b;
+        color: #fff;
+      }
+      .tabs b {
+        display: block;
+        font-size: 24px;
+        letter-spacing: -0.02em;
+        line-height: 1.25;
+      }
+      .tabs i {
+        font-style: normal;
+        opacity: 0.75;
+      }
+      .chart {
+        position: relative;
+        margin-top: 8px;
+        padding: 16px 14px 8px;
+        border-radius: 10px;
+        background: #fff;
+      }
+      .chart svg {
+        display: block;
+        width: 100%;
+        height: auto;
+      }
+      .chart text {
+        fill: #7b80a0;
+        font-size: 11px;
+      }
+      #says {
+        margin: 0 0 6px 4px;
+        font-weight: 600;
+      }
+      .note {
+        margin: 18px 0 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Atlas beta, week three</h1>
+      <p class="lead">
+        Sign-ups passed 1,200 a day and errors fell by half after Tuesday’s fix.
+      </p>
+      <div class="tabs" id="tabs">
+        <button type="button" data-of="signups" aria-pressed="true">
+          <i>Sign-ups</i><b>1,284</b><i>up 38%</i>
+        </button>
+        <button type="button" data-of="active" aria-pressed="false">
+          <i>Finished setup</i><b>71%</b><i>up 9 points</i>
+        </button>
+        <button type="button" data-of="errors" aria-pressed="false">
+          <i>Errors per 1,000</i><b>2.1</b><i>down 52%</i>
+        </button>
+      </div>
+      <div class="chart" id="chart" hidden>
+        <p id="says"></p>
+        <svg viewBox="0 0 600 220" id="plot"></svg>
+      </div>
+      <p class="note">
+        Full numbers are on
+        <a href="https://dash.northwind.dev/atlas">the Atlas dashboard</a>.
+        Reply if something looks wrong.
+      </p>
+    </div>
+    <script>
+      var days = 'Mon Tue Wed Thu Fri Sat Sun'.split(' ');
+      var data = {
+        signups: {
+          name: 'sign-ups',
+          color: '#4b5cf0',
+          last: [690, 742, 801, 846, 905, 872, 930],
+          now: [948, 1010, 1102, 1148, 1215, 1196, 1284],
+        },
+        active: {
+          name: '% finished setup',
+          color: '#0e9f8a',
+          last: [58, 60, 59, 61, 62, 61, 62],
+          now: [62, 64, 66, 67, 69, 70, 71],
+        },
+        errors: {
+          name: 'errors per 1,000',
+          color: '#e0567a',
+          last: [4.1, 4.3, 4.0, 4.4, 4.2, 4.3, 4.4],
+          now: [4.4, 4.5, 3.1, 2.6, 2.4, 2.2, 2.1],
+        },
+      };
+      var plot = document.getElementById('plot');
+      var says = document.getElementById('says');
+      var shown = data.signups;
+      var from = null;
+      var day = 6;
+
+      function x(i) {
+        return 24 + i * 92;
+      }
+      function points(list, top) {
+        return list.map(function (v, i) {
+          return [x(i), 186 - (v / top) * 168];
+        });
+      }
+      function line(list) {
+        return 'M' + list.join('L');
+      }
+      function draw(now, before) {
+        var dot = now[day];
+        var grid = [18, 74, 130, 186]
+          .map(function (y) {
+            return '<path d="M0 ' + y + 'H600" stroke="#eceef6"/>';
+          })
+          .join('');
+        var names = days
+          .map(function (d, i) {
+            return (
+              '<text x="' +
+              x(i) +
+              '" y="208" text-anchor="middle">' +
+              d +
+              '</text>'
+            );
+          })
+          .join('');
+        plot.innerHTML =
+          grid +
+          names +
+          '<path d="' +
+          line(now) +
+          'L' +
+          x(6) +
+          ' 186L' +
+          x(0) +
+          ' 186Z" fill="' +
+          shown.color +
+          '" opacity=".1"/><path d="' +
+          line(before) +
+          '" fill="none" stroke="#b9bdd3" stroke-width="2" stroke-dasharray="4 5"/>' +
+          '<path d="' +
+          line(now) +
+          '" fill="none" stroke="' +
+          shown.color +
+          '" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>' +
+          '<path d="M' +
+          dot[0] +
+          ' 18V186" stroke="' +
+          shown.color +
+          '" opacity=".35"/><circle cx="' +
+          dot[0] +
+          '" cy="' +
+          dot[1] +
+          '" r="6" fill="' +
+          shown.color +
+          '" stroke="#fff" stroke-width="2.5"/>';
+        says.textContent =
+          days[day] +
+          ': ' +
+          shown.now[day].toLocaleString('en') +
+          (shown === data.active ? '' : ' ') +
+          shown.name +
+          ', ' +
+          shown.last[day].toLocaleString('en') +
+          (shown === data.active ? '%' : '') +
+          ' the week before';
+      }
+      function target() {
+        var top = Math.max.apply(null, shown.now.concat(shown.last)) * 1.05;
+        return { now: points(shown.now, top), last: points(shown.last, top) };
+      }
+      function show() {
+        var to = target();
+        var old = from || {
+          now: to.now.map(function (p) {
+            return [p[0], 186];
+          }),
+          last: to.last,
+        };
+        var still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+        var start;
+        var want = shown;
+        function mix(a, b, t) {
+          return a.map(function (p, i) {
+            return [p[0], p[1] + (b[i][1] - p[1]) * t];
+          });
+        }
+        function step(time) {
+          if (want !== shown) return;
+          start = start || time;
+          var t = still ? 1 : Math.min(1, (time - start) / 420);
+          var e = 1 - Math.pow(1 - t, 3);
+          from = {
+            now: mix(old.now, to.now, e),
+            last: mix(old.last, to.last, e),
+          };
+          draw(from.now, from.last);
+          if (t < 1) requestAnimationFrame(step);
+        }
+        requestAnimationFrame(step);
+      }
+      document
+        .getElementById('tabs')
+        .addEventListener('click', function (event) {
+          var tab = event.target.closest('button');
+          if (!tab) return;
+          this.querySelectorAll('button').forEach(function (b) {
+            b.setAttribute('aria-pressed', b === tab);
+          });
+          shown = data[tab.dataset.of];
+          show();
+        });
+      plot.addEventListener('pointermove', function (event) {
+        var box = plot.getBoundingClientRect();
+        var at = ((event.clientX - box.left) / box.width) * 600;
+        day = Math.max(0, Math.min(6, Math.round((at - 24) / 92)));
+        if (from) draw(from.now, from.last);
+      });
+      document.getElementById('chart').hidden = false;
+      show();
+    </script>
+  </body>
+</html>
