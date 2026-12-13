@@ -9,9 +9,9 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
-	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
-	"github.com/Jishnu-Prasad888/my-mail/internal/store"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/paths"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/store"
 )
 
 // openData opens the database and the settings in it.

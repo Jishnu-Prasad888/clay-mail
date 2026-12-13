@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 // MetadataHeaders are the headers fetched for list rows.

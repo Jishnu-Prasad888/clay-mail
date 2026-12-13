@@ -17,7 +17,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 //go:embed migrations/*.sql

@@ -13,7 +13,7 @@ priority: "extra"
 maintainer: "Clay Mail contributors"
 description: "A fast desktop Gmail client with an agent approval queue"
 vendor: "Clay Mail"
-homepage: "https://github.com/Jishnu-Prasad888/my-mail"
+homepage: "https://github.com/Jishnu-Prasad888/clay-mail"
 license: "MIT"
 release: "1"
 

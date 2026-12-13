@@ -19,15 +19,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/agentq"
-	"github.com/Jishnu-Prasad888/my-mail/internal/auth"
-	"github.com/Jishnu-Prasad888/my-mail/internal/gmail"
-	"github.com/Jishnu-Prasad888/my-mail/internal/google"
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
-	"github.com/Jishnu-Prasad888/my-mail/internal/paths"
-	"github.com/Jishnu-Prasad888/my-mail/internal/store"
-	"github.com/Jishnu-Prasad888/my-mail/internal/syncer"
-	"github.com/Jishnu-Prasad888/my-mail/internal/version"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/agentq"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/auth"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/gmail"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/google"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/paths"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/store"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/syncer"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/version"
 )
 
 // MailService is the API the frontend calls.

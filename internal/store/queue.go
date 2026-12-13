@@ -9,7 +9,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Jishnu-Prasad888/my-mail/internal/model"
+	"github.com/Jishnu-Prasad888/clay-mail/internal/model"
 )
 
 const queueCols = `id,status,account_id,from_email,to_json,cc_json,bcc_json,subject,body_text,body_html,attachments_json,
